@@ -26,7 +26,7 @@ V2 将职责分成四层：
 | Primary Agent | 唯一 Orchestrator；理解命令、调度 Worker、呈现人工 Gate |
 | `hulane-control` MCP | 状态迁移、GitHub 同步、worktree、一次性授权、交付证据核验 |
 | Subagents | Planner / Designer / Design Critic / Coder / Tester / Reviewer / Build Checker 的有界工作 |
-| Hooks | Session 注入约束、PreToolUse 保护敏感操作、Stop 阻止虚假 Done |
+| Hooks | Session 注入约束、PreToolUse 保护敏感操作、UserPromptSubmit 注入额度续跑提示、Stop 阻止虚假 Done |
 
 Subagent 不得启动 Subagent，也没有 MCP 控制面工具。
 
@@ -277,8 +277,13 @@ Build Checker 必须独立核对：
 | `hulane_authorize_release` | 签发仓库级 release 令牌对（tag 创建 + tag 推送，单次、钉死 version+SHA） |
 | `hulane_verify_delivery` | 交叉核验完整供应链证据 |
 | `hulane_record_specs_synced` | 校验 merged_sha 树内 delta 触达的主规格（无快照回退全量）并记录 specs_synced |
+| `hulane_quota_resume` | 仅 BigModel coding plan 的 GLM 会话启用：派发前额度预检（读密钥当场提示、调额度接口），额度不足则暂停并上后台定时器，到点唤醒后再查一次额度自动续跑；接口、密钥失败一律降级为照常派发 |
 
 MCP stdio server 同时支持当前 `2026-07-28` 发现协议和旧版初始化协议。
+
+插件共挂 4 个 Hook 事件：`SessionStart`（注入当前状态与额度续跑断点提示）、
+`PreToolUse`（Bash 特权守卫与执行纪律守卫、Edit/Write 检查配置保护）、
+`UserPromptSubmit`（额度续跑断点提示）、`Stop`（阻止虚假 Done）。
 
 ## 10. Slash Commands
 

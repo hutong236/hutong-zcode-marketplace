@@ -18,6 +18,7 @@ import { initializeTargetRepository } from "../scripts/lib/initializer.mjs";
 import { writeProjection } from "../scripts/lib/projection.mjs";
 import { DEFAULT_PR_CHECK, verifyPullRequestChecks } from "../scripts/lib/pr-checks.mjs";
 import { CAPABILITY_SPEC_FILE, isCapabilitySpecPath, SPECS_DIR, validateSpecFile } from "../scripts/lib/specs.mjs";
+import { quotaResume } from "../scripts/lib/quota-resume.mjs";
 
 const objectSchema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const text = { type: "string", minLength: 1 };
@@ -157,6 +158,18 @@ export const TOOL_DEFINITIONS = Object.freeze([
     }, ["version", "sha", "actor", "evidence"]),
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
+  {
+    name: "hulane_quota_resume",
+    description: "GLM quota pre-check and timer resume, enabled only when the declared session_model is a BigModel coding plan GLM (providerId/modelId). before_dispatch: reads the coding-plan key once (the key-read notice is the first result field), queries the quota API, then either pauses with a background timer command or writes an in-flight checkpoint and returns the timer command; dispatch_done marks the step complete; on_wake re-checks the quota after the timer fires and answers resume / pause / noop / stale / stop / locked (locked: another timer holds the quota lock — held_since / lease_until are returned; stale: the presented timer was superseded). dispatch_done and on_wake require the timer id. Never blocks the pipeline: degraded is null or one of key_missing, api_unavailable, next_reset_unknown, internal_error, timer_command_rejected. timer_rejected is true when the timer command was denied by the guard (no command is returned, no timer is started); when the quota API is degraded at the same time, degraded reports that API-side reason instead of timer_command_rejected.",
+    inputSchema: objectSchema({
+      id,
+      mode: { enum: ["before_dispatch", "dispatch_done", "on_wake"] },
+      step: { type: "string", pattern: "^[A-Za-z0-9_#.-]{1,64}$" },
+      session_model: { type: "string" },
+      timer: { type: "string", pattern: "^[0-9a-f]{16}$" },
+    }, ["id", "mode"]),
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
 ]);
 
 function repositoryFor(root, explicit) {
@@ -270,6 +283,11 @@ export function callTool(name, args = {}, context = {}) {
 
   if (name === "hulane_preflight") return runPreflight(root);
   if (name === "hulane_initialize") return initializeTargetRepository(root, context.pluginRoot, args.repository ?? null);
+  if (name === "hulane_quota_resume") {
+    // 唯一返回 Promise 的工具(额度接口是异步调用),server.mjs 已 await callTool;
+    // 其余工具保持同步返回。context.quotaResume 仅供测试注入依赖(fetch、配置路径、now 等)
+    return quotaResume(args, { root, sessionId: context.sessionId ?? null, ...context.quotaResume });
+  }
 
   if (name === "hulane_open_work_item") {
     // 本地优先开单(REQ-11):输入校验前置,之后零 gh 调用——编号取 store 内

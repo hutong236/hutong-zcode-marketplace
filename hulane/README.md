@@ -105,6 +105,51 @@ exemption for pure-infra/docs), is always false for small ones, and legacy
 items are grandfathered — the state machine and the guard both reject closing
 an unsynced required item.
 
+GLM quota resume (BigModel coding plan only, REQ-17): when a BigModel coding plan
+GLM session runs out of its 5-hour quota, the turn dies on the first error and
+nothing restarts it. `hulane_quota_resume` (mode `before_dispatch`) checks the
+quota before every post-Gate-A subagent dispatch. Low quota pauses the dispatch
+and arms one background timer that sleeps until the reset time plus a 2-minute
+grace; sufficient quota writes an in-flight checkpoint and returns the same timer
+command. The timer's exit text carries the resume instruction, the orchestrator
+calls `on_wake`, and the quota is re-checked before the item resumes without
+asking the user. Human gates are unchanged and `/hulane_resume` stays the manual
+fallback. The key is read from `~/.zcode/v2/config.json`
+(`builtin:bigmodel-coding-plan`), announced as the first result field, and never
+written to the audit trail, checkpoints, hook output, or errors. Any other session
+model gets `enabled=false` and the normal flow. The `UserPromptSubmit` and
+`SessionStart` hooks only read checkpoints under `<control dir>/quota-resume/`
+and inject a resume hint once a timer is gone — the fallback after the app quits;
+with `enabled=false` they stay silent, like the tool. Requires the ZCode App to
+stay open: no Cron and no external process. See
+`openspec/changes/archive/REQ-17/decisions.md`.
+
+Quota-resume side files never touch `state.json`; all of them live under
+`<control dir>/quota-resume/`:
+
+- `config.json` (optional; a missing file or field falls back to the default):
+  `enabled` (default `true`) switches the tool and the hooks off together,
+  `threshold_pct` (default 10) is the remaining-percentage pause threshold, and
+  `grace_minutes` (default 2, range 0–120) delays the timer past the reset time.
+- `checkpoints/<ID>.json` — one checkpoint per Work Item, including the quota lock.
+- `timers/<timer_id>.pid` — written by the timer command itself; read to tell
+  whether a timer process is still alive.
+- `audit.jsonl` — append-only audit (key read, quota check, timer armed,
+  checkpoint written, lock acquired or denied); never contains the key.
+
+`degraded` is null or exactly one of: `key_missing` (no usable coding-plan key —
+a value shorter than 8 characters counts as missing), `api_unavailable` (quota
+API timeout, non-200, or invalid JSON), `next_reset_unknown` (no 5-hour reset
+time in the response), `internal_error` (the tool failed on its own files; the
+pipeline continues), `timer_command_rejected` (the timer command would be denied
+by the PreToolUse guard — for example the control directory path contains both a
+`git` and a `tag` segment — so no command is returned and no timer is started).
+`timer_rejected` (always present, default `false`) is `true` whenever the timer
+command was denied that way. When the quota API is degraded at the same time,
+`degraded` reports the API-side reason (`key_missing` or `api_unavailable`)
+instead of `timer_command_rejected`, because that is the more fundamental
+problem; `timer_rejected` still carries the rejected command.
+
 Image delivery is complete only after the Actions artifact and GitHub Release
 metadata agree with the merged SHA and an independent GHCR digest lookup. The
 tag-only workflow generates SBOM and provenance attestations. See
