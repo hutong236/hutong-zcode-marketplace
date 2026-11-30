@@ -161,7 +161,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     requirementCounts[capability] = spec.requirements.length;
   }
   assert.equal(requirementCounts["hulane-release-workflow"], 7);
-  assert.equal(requirementCounts["hulane-work-item-lifecycle"], 12);
+  assert.equal(requirementCounts["hulane-work-item-lifecycle"], 13);
   assert.equal(requirementCounts["hulane-execution-discipline"], 5);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
@@ -170,15 +170,16 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
   // BUG-15 的 delta:lifecycle 一个 MODIFIED(作废终态整块重写)+ 一个 ADDED;
   // BUG-16 的 delta:lifecycle 一个 MODIFIED 组(作废终态 + 特权操作单调用
   // 两个需求)+ release-workflow 一个 MODIFIED 组(release 令牌约束);
-  // REQ-17 的 delta:lifecycle 一个 ADDED 组(GLM 额度预检与定时器续跑六个需求)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"] };
+  // REQ-17 的 delta:lifecycle 一个 ADDED 组(GLM 额度预检与定时器续跑六个需求);
+  // BUG-18 的 delta:lifecycle 一个 ADDED 组(PR 检查核验与 merging 态重钉)
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -239,6 +240,14 @@ test("dogfood specs in this repository pass their own validator", () => {
     "特权操作单调用与受控形态零误拒",
     "release 令牌约束",
   ]);
+  // BUG-18 的 delta:lifecycle 一个 ADDED 组(PR 检查核验与 merging 态重钉)
+  const bug18 = validateSpecFile(
+    `openspec/changes/archive/BUG-18/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "BUG-18", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(bug18.groups.flatMap((group) => group.requirements), [
+    "PR 检查核验与 merging 态重钉",
+  ]);
   // 主规格智能合并落位:两个需求块都在 lifecycle 主规格里,MODIFIED 块的
   // 3 个 reason 解析 scenario 与 ADDED 块的 7 个 scenario 齐全
   const lifecycle = validateSpecFile(
@@ -273,6 +282,15 @@ test("dogfood specs in this repository pass their own validator", () => {
     "钉死 SHA 与 tag 名锚定引号外",
     "状态自证目标号取首个引号外点名",
   ]);
+  // BUG-18 主规格合并落位:merging 重钉五个 scenario 齐全
+  const repinRequirement = lifecycle.requirements.find((requirement) => requirement.name === "PR 检查核验与 merging 态重钉");
+  assert.deepEqual(repinRequirement.scenarios, [
+    "head 未变时从 merging 重验幂等",
+    "head 变更后重钉成功",
+    "新 head 校验不过状态与字段不动",
+    "其它状态不得走 merging 自环",
+    "merging 自环不消耗返工预算",
+  ]);
   // BUG-16 主规格合并落位(release 侧):令牌约束补引号外锚定条款与
   // 消息体字样/受控形态两 scenario,其余 scenario 逐字保持
   const release = validateSpecFile(
@@ -306,5 +324,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     "接口降级与审计",
   ];
   assert.deepEqual(req17.groups.flatMap((group) => group.requirements), quotaRequirements);
-  assert.deepEqual(lifecycle.requirements.slice(6).map((requirement) => requirement.name), quotaRequirements);
+  // REQ-17 六个需求之后依次是 BUG-18 的 ADDED 需求(需求 12→13)
+  assert.deepEqual(lifecycle.requirements.slice(6, 12).map((requirement) => requirement.name), quotaRequirements);
+  assert.deepEqual(lifecycle.requirements.slice(12).map((requirement) => requirement.name), ["PR 检查核验与 merging 态重钉"]);
 });

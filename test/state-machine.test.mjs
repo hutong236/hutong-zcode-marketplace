@@ -246,6 +246,111 @@ test("high-risk checks stop at human Gate B under either guard mode", () => {
   assert.equal(controlPlaneHigh.status, "waiting_human_merge");
 });
 
+// ===== BUG-18:merging 态 checks_passed 自环重钉 =====
+// merging 只有 pr_merged 一条出路;PR head 因 update-branch 前移后,旧 pr_head_sha
+// 与远端无交集,合并守卫永远拒。verify 在 merging 重验并自环重钉,状态保持 merging,
+// 不弹回 waiting_human_merge(高风险单已过 Gate B),不消耗 rework 预算。
+
+function mergingItem(overrides = {}) {
+  return {
+    ...runtimeItem(overrides),
+    status: "merging",
+    human_approval: "approved",
+    tester_result: "passed",
+    reviewer_result: "approved",
+    pr_number: 42,
+    pr_checks: "passed",
+    ...githubGuard,
+  };
+}
+
+test("merging state re-pins the verified head via a checks_passed self-loop", () => {
+  const item = mergingItem();
+  const newSha = "c".repeat(40);
+  const repinned = move(item, "checks_passed", { ...githubGuard, pr_head_sha: newSha });
+  assert.equal(repinned.status, "merging");
+  assert.equal(repinned.pr_head_sha, newSha);
+  assert.equal(repinned.next_action, "merge_pr");
+  assert.equal(repinned.revision, item.revision + 1);
+  const last = repinned.history.at(-1);
+  assert.equal(last.event, "checks_passed");
+  assert.equal(last.from, "merging");
+  assert.equal(last.to, "merging");
+  assert.equal(validateWorkItem(repinned), true);
+});
+
+test("merging re-verification with an unchanged head keeps every guard field value", () => {
+  const item = mergingItem();
+  const once = move(item, "checks_passed", githubGuard);
+  const twice = move(once, "checks_passed", githubGuard);
+  assert.equal(twice.status, "merging");
+  assert.equal(twice.pr_head_sha, githubGuard.pr_head_sha);
+  assert.equal(twice.pr_check_name, githubGuard.pr_check_name);
+  assert.equal(twice.pr_check_run_url, githubGuard.pr_check_run_url);
+  assert.equal(twice.merge_guard_mode, githubGuard.merge_guard_mode);
+  assert.equal(twice.required_checks_enforced, true);
+  // 幂等重验照常 revision+1、history 追加自环痕迹
+  assert.equal(twice.revision, item.revision + 2);
+  assert.equal(twice.history.at(-1).from, "merging");
+  assert.equal(twice.history.at(-1).to, "merging");
+  assert.equal(twice.next_action, "merge_pr");
+});
+
+test("high-risk items re-pin in merging without bouncing back to human Gate B", () => {
+  const item = mergingItem({ risk_level: "high" });
+  const newSha = "d".repeat(40);
+  const repinned = move(item, "checks_passed", { ...githubGuard, pr_head_sha: newSha });
+  assert.equal(repinned.status, "merging");
+  assert.equal(repinned.pr_head_sha, newSha);
+  assert.equal(repinned.next_action, "merge_pr");
+});
+
+test("consecutive merging re-pins never consume the rework budget", () => {
+  let item = mergingItem();
+  const shas = ["d".repeat(40), "e".repeat(40), "f".repeat(40)];
+  for (const [index, newSha] of shas.entries()) {
+    item = move(item, "checks_passed", { ...githubGuard, pr_head_sha: newSha });
+    assert.equal(item.status, "merging");
+    assert.equal(item.rework_count, 0);
+    assert.equal(item.blocked, false);
+    assert.equal(item.pr_head_sha, shas[index]);
+  }
+  assert.equal(item.rework_count, 0);
+});
+
+test("checks_passed from states other than pr_checking/merging still throws", () => {
+  const base = {
+    human_approval: "approved",
+    tester_result: "passed",
+    reviewer_result: "approved",
+    pr_number: 42,
+  };
+  assert.throws(
+    () => move({ ...runtimeItem({ risk_level: "high" }), ...base, status: "waiting_human_merge" }, "checks_passed", githubGuard),
+    /only valid from pr_checking or merging/,
+  );
+  assert.throws(
+    () => move({ ...runtimeItem(), ...base, status: "pr_open" }, "checks_passed", githubGuard),
+    /only valid from pr_checking or merging/,
+  );
+});
+
+test("merging re-pin still enforces the checks_passed evidence chain", () => {
+  const item = mergingItem();
+  // 防御纵深:缺 pr_check_run_url 的不完整 guard patch 被拒(applyEvent 证据强制先于自环落位)
+  assert.throws(
+    () => move(item, "checks_passed", { ...githubGuard, pr_head_sha: "c".repeat(40), pr_check_run_url: "   " }),
+    /GitHub PR check URL/,
+  );
+  assert.throws(
+    () => move(item, "checks_passed", { ...githubGuard, pr_head_sha: "not-a-sha" }),
+    /verified PR head SHA/,
+  );
+  // 抛错即整体不动:入参对象未被触碰
+  assert.equal(item.status, "merging");
+  assert.equal(item.revision, 1);
+});
+
 test("planning requires an isolated branch and worktree", () => {
   let item = move(runtimeItem(), "approve_requirement", {}, "human:owner");
   assert.throws(() => move(item, "start_planning"), /requires branch/);

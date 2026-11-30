@@ -391,7 +391,14 @@ function targetFor(item, event, payload) {
     return target;
   }
   if (event === "checks_passed") {
-    if (item.status !== "pr_checking") throw new Error("checks_passed requires pr_checking");
+    // BUG-18:merging 自环重钉(仿 specs_synced / issue_closed-on-abandoned 先例)——
+    // PR head 因 update-branch 前移后,verify 在 merging 态重验并以当次实查结果
+    // 原地更新 pr_head_sha 等守卫证据,状态保持 merging。自环必须置于风险分流
+    // 之前:merging 里的高风险单已经过 Gate B 的 approve_merge,不得弹回
+    // waiting_human_merge 制造第二个死锁。自环不消耗 rework 预算(checks_passed
+    // 不在 REWORK_EVENTS),patch 证据强制(applyEvent)照常生效
+    if (item.status === "merging") return "merging";
+    if (item.status !== "pr_checking") throw new Error("checks_passed is only valid from pr_checking or merging");
     // Gate B 只由高风险触发;控制面守卫的低/中风险依赖已核验的补偿控制
     // (全部上报检查成功 + 精确 Head SHA + --match-head-commit)自动合并
     return item.risk_level === "high" ? "waiting_human_merge" : "merging";

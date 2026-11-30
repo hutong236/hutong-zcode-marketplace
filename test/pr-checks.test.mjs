@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { evaluatePrCheckEvidence } from "../hulane/scripts/lib/pr-checks.mjs";
+import { evaluatePrCheckEvidence, verifyPullRequestChecks } from "../hulane/scripts/lib/pr-checks.mjs";
 
 const sha = "a".repeat(40);
 const check = {
@@ -87,4 +87,20 @@ test("control-plane mode requires every reported check to succeed", () => {
     isPrivate: true,
     requiredContexts: [],
   }), /every reported PR check/);
+});
+
+// BUG-18:状态门放宽为 pr_checking 或 merging(merging 态重钉承接)。状态门是
+// verifyPullRequestChecks 的第一行,不触 gh,直接单测。
+test("verifyPullRequestChecks admits only pr_checking and merging past the state gate", () => {
+  for (const status of ["review", "building", "done"]) {
+    assert.throws(
+      () => verifyPullRequestChecks({ root: process.cwd(), repository: "acme/demo", item: { status, pr_number: 42 } }),
+      /pr_checking or merging/,
+    );
+  }
+  // merging 不再触发状态错:越门后撞 gh(不存在的仓库)以 gh 错误失败,而非状态错误
+  assert.throws(
+    () => verifyPullRequestChecks({ root: process.cwd(), repository: "acme/nonexistent-demo-bug18", item: { status: "merging", pr_number: 42 } }),
+    (error) => !/pr_checking or merging/.test(error.message),
+  );
 });
