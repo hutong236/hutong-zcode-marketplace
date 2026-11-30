@@ -29,7 +29,7 @@ hutong-zcode-marketplace/
   在 README、INSTALL、流程规范、SKILL 四处原样存在(防漂移哨兵)
 - 规格层:SKILL 引用 `openspec/specs/` 路径;openspec 主规格/delta 模板存在;
   本仓库 PR checks 脚本与模板一致且含可选 `openspec validate --specs` 软校验
-- hooks:Bash PreToolUse 守卫、SessionStart、Stop
+- hooks:Bash PreToolUse 守卫、SessionStart、UserPromptSubmit、Stop
 - 模板安全:镜像 workflow 只由 tag 触发且禁止 `workflow_dispatch`、
   SBOM + max provenance;PR checks workflow 跑 `pull_request`
 - 运行时必需文件存在;全仓库无 `.DS_Store`

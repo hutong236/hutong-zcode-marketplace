@@ -32,7 +32,7 @@ Settings → Plugins → Create → Add marketplace
 变更后应新建 ZCode Session，使运行时重新加载组件。
 
 在插件详情中确认 `hulane-control` 出现在 Plugin MCP servers，并在 Hooks
-中看到 SessionStart、PreToolUse 与 Stop。V2 不需要手工添加 MCP 配置。
+中看到 SessionStart、PreToolUse、UserPromptSubmit 与 Stop。V2 不需要手工添加 MCP 配置。
 
 ## 初始化目标项目
 

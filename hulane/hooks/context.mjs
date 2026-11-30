@@ -4,6 +4,7 @@ import fs from "node:fs";
 import process from "node:process";
 import { findControlRoot, readStore, storePath } from "../scripts/lib/state-store.mjs";
 import { isTerminalState } from "../scripts/lib/state-machine.mjs";
+import { quotaResumeHint } from "../scripts/lib/quota-resume-store.mjs";
 
 let raw = "";
 process.stdin.setEncoding("utf8");
@@ -32,6 +33,15 @@ try {
   }
 } catch {
   context += " The current directory is not a Git worktree.";
+}
+
+// REQ-17:额度续跑断点提示(App 退出后通知丢失的兜底)。只读旁路文件,独立
+// try/catch——读取失败时静默放行,不改变上面三分支诊断与 fail-closed 语义
+try {
+  const quotaHint = quotaResumeHint(findControlRoot(input.cwd ?? process.cwd()));
+  if (quotaHint) context += ` ${quotaHint}`;
+} catch {
+  // 断点读取失败不影响会话启动
 }
 
 process.stdout.write(JSON.stringify({

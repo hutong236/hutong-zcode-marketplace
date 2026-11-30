@@ -38,6 +38,18 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/quota-prompt.mjs"],
+            "timeoutMs": 5000
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
