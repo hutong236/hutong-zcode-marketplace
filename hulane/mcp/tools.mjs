@@ -109,7 +109,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "hulane_verify_pr_checks",
-    description: "Verify the exact PR head and successful workflow check; use GitHub enforcement when available or the private-repository control-plane guard otherwise.",
+    description: "Verify the exact PR head and successful workflow check; use GitHub enforcement when available or the private-repository control-plane guard otherwise. Also re-pins the verified head SHA when called from merging state (self-loop; rework budget untouched).",
     inputSchema: objectSchema({
       id, check_name: { type: "string", minLength: 1, default: DEFAULT_PR_CHECK },
       actor: { const: "orchestrator" }, evidence: text,

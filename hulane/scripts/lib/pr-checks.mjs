@@ -106,7 +106,13 @@ function rulesetContexts(rules) {
 }
 
 export function verifyPullRequestChecks({ root, repository, item, checkName = DEFAULT_PR_CHECK }) {
-  if (item.status !== "pr_checking") throw new Error("PR check verification requires pr_checking state");
+  // BUG-18:merging 态重钉——PR head 因 update-branch 等原因前移后,状态里钉定的
+  // 旧 pr_head_sha 与远端实际新 head 无交集,合并守卫永远拒(merging 只有 pr_merged
+  // 一条出路,即成死锁)。verify 放宽到 merging:以当次 GitHub 实查结果重验,
+  // checks_passed 的 merging 自环(state-machine.mjs)承接重钉
+  if (item.status !== "pr_checking" && item.status !== "merging") {
+    throw new Error("PR check verification requires pr_checking or merging state");
+  }
   if (!Number.isInteger(item.pr_number)) throw new Error("PR check verification requires a recorded PR number");
 
   const repositoryInfo = JSON.parse(runGh([
