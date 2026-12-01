@@ -3,6 +3,13 @@
 All notable changes to `hulane` (formerly `cmdb-dev`) are recorded here.
 Versions follow Semantic Versioning.
 
+## [3.14.0] - 2026-12-01
+
+### Added
+
+- 额度耗尽自动续跑（REQ-17）：新增第 16 个 MCP 工具 `hulane_quota_resume`（before_dispatch / dispatch_done / on_wake 三模式）——仅 BigModel coding plan 的 GLM 会话启用（provider 同含 `bigmodel` 与 `coding-plan` 且 modelId 以 `GLM` 开头，模型名由编排者声明传入）；Gate A 后每次派发子代理前查额度（读密钥当场提示 + 无密钥审计），5 小时窗口剩余 ≤10%（`threshold_pct` 可配）暂停不派发并告知恢复时间；充足则写断点并返回后台定时器命令（等到额度重置 + 2 分钟退出，同一额度窗口跨派发复用，派发结束只更新断点不撤定时器——后台任务退出即唤醒会话，提前撤等于白唤醒一次失败回合）；定时器退出唤醒会话后 `on_wake` 重查额度并按 `/hulane_resume` 语义自动续跑，无需人工输入。新增 `UserPromptSubmit` 钩子（钩子事件 3→4，`hulane/hooks/quota-prompt.mjs`）：只读扫描断点，对到期的额度暂停或定时器已丢失的派发进行中断点注入续跑提示——App 退出会同时丢定时器、杀子代理、丢通知（2026-11-26 实证），此兜底为必需项；钩子不读密钥、不联网，出错静默放行绝不拦截用户输入。防撞车：锁 = 最近一次为本单上定时器的 timer_id + 租约，写断点后回读校验。SKILL 新增额度编排一节（含单写者规则：本会话仍在等该子步骤的子代理时不重派）与 4 处步骤指针；`/hulane_resume` 保留人工兜底（同样受额度锁约束）。lifecycle 规格 ADDED 6 条需求 23 个场景（6→12）。配置位于控制目录 `quota-resume/config.json`（`enabled` / `threshold_pct`=10 / `grace_minutes`=2）。状态机、schema、守卫零改动。
+- 合并死锁修复——merging 态重钉（BUG-18）：`hulane_verify_pr_checks` 状态门放宽为 pr_checking 或 merging，`checks_passed` 在 merging 态自环重钉 `pr_head_sha` 等守卫证据字段——解除「PR head 因 update-branch 追平 main 变更后，守卫钉定旧 head 与 gh 客户端钉定新 head 双向夹死」的合并死锁（REQ-17 合并时实证，连 --admin 都绕不开）。自环置于风险分流之前（Gate B 已过的高风险单不弹回 waiting_human_merge）、不消耗 rework 预算（checks_failed 回环方案因返工语义与预算耗尽被拒）、失败 fail-closed 抛错零写入；守卫/schema/tools 逻辑零改动（守卫读重钉后字段自然放行；重钉 revision+1 使重钉前签发的合并令牌经 state_revision 校验自动失效）。lifecycle 规格 ADDED「PR 检查核验与 merging 态重钉」1 条需求 5 个场景（12→13）——该行为早于规格层落地，本次连同既有基线一并补全。
+
 ## [3.13.0] - 2026-11-26
 
 ### Added
