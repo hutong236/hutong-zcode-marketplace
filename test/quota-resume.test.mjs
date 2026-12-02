@@ -54,7 +54,6 @@ const KIMI = "account:moonshot/kimi-for-coding";
 const QUOTA_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 const HOUR = 60 * 60 * 1000;
 const MINUTE = 60 * 1000;
-const LEASE_MS = 30 * MINUTE;
 // 额度窗口重置时刻:北京时间 2026-11-26 20:42:22
 const RESET_MS = Date.parse("2026-11-26T20:42:22+08:00");
 // 默认「现在」:北京时间 2026-11-26 12:00,距重置 8 小时 42 分
@@ -66,7 +65,7 @@ const STRANGER = "0123456789abcdef";
 const RESULT_KEYS = [
   "notice", "enabled", "reason", "decision", "degraded", "timer_rejected", "quota", "timer_action", "timer_id",
   "due_epoch_s", "timer_command", "run_in_background", "checkpoint", "redispatch", "human_gate",
-  "lock", "audit_path",
+  "audit_path",
 ];
 
 function setItemStatus(root, status, patch = {}) {
@@ -345,8 +344,8 @@ test("acceptance 1 + 23: a GLM before_dispatch announces the key read first and 
   assert.equal(h.fetchCalls[0].authorization, `Bearer ${SECRET}`);
 
   const audit = auditOf(h.root);
-  // 按序出现(锁的获取夹在查额度与写断点之间)
-  assert.deepEqual(audit.map((entry) => entry.event), ["key_read", "quota_checked", "lock_acquired", "checkpoint_written", "timer_armed"]);
+  // 按序出现(BUG-19 去锁:不再有 lock_acquired)
+  assert.deepEqual(audit.map((entry) => entry.event), ["key_read", "quota_checked", "checkpoint_written", "timer_armed"]);
   for (const entry of audit) {
     assert.equal(entry.item, "REQ-17");
     assert.equal(entry.purpose, "before_dispatch");
@@ -379,12 +378,11 @@ test("acceptance 4: sufficient quota writes the armed checkpoint first and retur
   assert.equal(stored.next_reset_ms, RESET_MS);
   assert.equal(stored.session_model, MODEL);
   assert.deepEqual(stored.timer, { id: result.timer_id, due_epoch_s: RESET_MS / 1000 + 120, armed_at: NOW_ISO });
-  assert.deepEqual(stored.lock, {
-    owner: result.timer_id, acquired_at: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString(),
-    resumed_at: null, session_hint: "session-hint-1",
-  });
+  // BUG-19 去锁:resumed_at 与 session_hint 都在断点顶层,不再有 lock 块
+  assert.equal(stored.resumed_at, null);
+  assert.equal(stored.session_hint, "session-hint-1");
   assert.equal(stored.updated_at, NOW_ISO);
-  assert.deepEqual(result.lock, { owner: result.timer_id, held_since: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString() });
+  assert.equal("lock" in stored, false);
   assert.equal(result.redispatch, null);
   assert.equal(result.human_gate, null);
 
@@ -458,6 +456,40 @@ test("acceptance 10: the threshold is configurable and defaults to 10", async ()
 
   // 剩余恰等于阈值也算不足
   assert.equal((await before(harness({ used: 90 }))).decision, "pause");
+});
+
+test("quota resume (BUG-19): checkpoints written by the locked implementation are still readable — the legacy lock block is migrated or ignored", () => {
+  // 旧格式(锁时代)断点:顶层无 resumed_at / session_hint,都在 lock 块里
+  const root = managedRepository();
+  const dir = path.join(root, ".hulane", "quota-resume", "checkpoints");
+  fs.mkdirSync(dir, { recursive: true });
+  const legacyResumed = {
+    schema_version: 1, item: "REQ-17", state: "paused", session_model: MODEL,
+    dispatch: { step: "coder#1", in_flight: false, started_at: null, ended_at: null },
+    item_status_at_arm: "doing", next_reset_ms: RESET_MS,
+    timer: { id: STRANGER, due_epoch_s: RESET_MS / 1000 + 120, armed_at: NOW_ISO },
+    lock: { owner: STRANGER, acquired_at: NOW_ISO, lease_until: new Date(NOW_MS + HOUR).toISOString(), resumed_at: NOW_ISO, session_hint: "legacy-session" },
+    updated_at: NOW_ISO,
+  };
+  fs.writeFileSync(path.join(dir, "REQ-17.json"), JSON.stringify(legacyResumed));
+  const migrated = readCheckpoint(root, "REQ-17");
+  assert.equal(migrated.resumed_at, NOW_ISO, "resumed_at migrates out of the legacy lock block");
+  assert.equal(migrated.session_hint, "legacy-session");
+  assert.equal("lock" in migrated, false, "the lock block is not echoed back");
+  // 已续跑的旧断点:钩子按「正在续跑」提示,不注入续跑指令
+  const hint = quotaResumeHint(root, { now: () => new Date(NOW_MS + 31 * MINUTE) });
+  assert.match(hint, /正在续跑，请勿手动续跑。/);
+  assert.doesNotMatch(hint, /mode=on_wake|尚未续跑/);
+
+  // lock 块里没有 resumed_at(从未续跑):读入不报错,字段按空值处理,钩子照常注入续跑指令
+  fs.writeFileSync(path.join(dir, "REQ-17.json"), JSON.stringify({
+    ...legacyResumed,
+    lock: { owner: STRANGER, acquired_at: NOW_ISO, lease_until: new Date(NOW_MS + HOUR).toISOString(), resumed_at: null, session_hint: null },
+  }));
+  const neverResumed = readCheckpoint(root, "REQ-17");
+  assert.equal(neverResumed.resumed_at, null);
+  assert.equal(neverResumed.session_hint, null);
+  assert.match(quotaResumeHint(root, { now: () => new Date(NOW_MS + 31 * MINUTE) }), /尚未续跑/);
 });
 
 test("quota resume: the grace period is configurable and the timer never waits less than 60 seconds", async () => {
@@ -673,6 +705,18 @@ test("acceptance 6: the timer is reused inside the same quota window and re-arme
     assert.equal(second.due_epoch_s, first.due_epoch_s);
     assert.equal(second.checkpoint.dispatch.step, "tester_reviewer#1");
     assert.deepEqual(checkpointOf(h.root).timer, { id: first.timer_id, due_epoch_s: first.due_epoch_s, armed_at: NOW_ISO });
+    // REQ-1 事故回归:同窗口不带 timer(派发完到下一次 before_dispatch 之间丢了凭证)
+    // 照样 reuse——绝不 locked,流水线照常派发
+    const credentialless = await before(h, { step: "reviewer#1" });
+    assert.equal(credentialless.decision, "proceed");
+    assert.equal(credentialless.timer_action, "reuse");
+    assert.equal(credentialless.timer_id, first.timer_id);
+    assert.equal(credentialless.timer_command, null);
+    // 异币也一样:timer 只用于唤醒关联,不是凭证
+    const stranger = await before(h, { timer: STRANGER });
+    assert.equal(stranger.decision, "proceed");
+    assert.equal(stranger.timer_action, "reuse");
+    assert.equal(stranger.timer_id, first.timer_id);
   } finally {
     await killTimer(child, h.root, first.timer_id);
   }
@@ -684,7 +728,7 @@ test("acceptance 6: the timer is reused inside the same quota window and re-arme
   assert.notEqual(revived.timer_id, first.timer_id);
   assert.ok(revived.timer_command);
 
-  // 换窗口(nextResetTime 变化):旧进程还活着也重新铸,锁跟随新的定时器
+  // 换窗口(nextResetTime 变化):旧进程还活着也重新铸,断点跟着新定时器走
   const windowChild = liveTimer(h.root, revived.timer_id);
   try {
     h.state.resetMs = NEXT_WINDOW_MS;
@@ -693,7 +737,7 @@ test("acceptance 6: the timer is reused inside the same quota window and re-arme
     assert.notEqual(next.timer_id, revived.timer_id);
     assert.equal(next.due_epoch_s, NEXT_WINDOW_MS / 1000 + 120);
     assert.equal(checkpointOf(h.root).next_reset_ms, NEXT_WINDOW_MS);
-    assert.equal(checkpointOf(h.root).lock.owner, next.timer_id);
+    assert.equal(checkpointOf(h.root).timer.id, next.timer_id);
   } finally {
     await killTimer(windowChild, h.root, revived.timer_id);
   }
@@ -704,7 +748,7 @@ test("acceptance 7: dispatch_done marks the step complete and leaves the timer a
   const armed = await before(h);
   const child = liveTimer(h.root, armed.timer_id);
   try {
-    // 两小时后派发返回:租约早已过期,持有者出示同一 timer 照常通过
+    // 两小时后派发返回:记账不验凭证(BUG-19 去锁),带不带 timer 都照常记
     const later = NOW_MS + 2 * HOUR;
     h.state.nowMs = later;
     const pidBefore = fs.readFileSync(timerPidPath(h.root, armed.timer_id), "utf8");
@@ -722,7 +766,8 @@ test("acceptance 7: dispatch_done marks the step complete and leaves the timer a
     assert.equal(stored.next_reset_ms, RESET_MS);
     assert.equal(fs.readFileSync(timerPidPath(h.root, armed.timer_id), "utf8"), pidBefore);
     assert.equal(isTimerAlive(h.root, armed.timer_id), true);
-    assert.equal(done.lock.held_since, new Date(later).toISOString());
+    assert.equal("lock" in done, false);
+    assert.equal("lock" in stored, false);
     // 重复调用幂等
     const again = await h.run({ id: "REQ-17", mode: "dispatch_done", timer: armed.timer_id });
     assert.equal(again.decision, "noop");
@@ -732,130 +777,116 @@ test("acceptance 7: dispatch_done marks the step complete and leaves the timer a
   }
   // 没有断点的工单:无事可做
   assert.equal((await harness().run({ id: "REQ-17", mode: "dispatch_done", timer: STRANGER })).decision, "noop");
+
+  // REQ-1 事故回归:不带 timer 的 dispatch_done 照常记账,绝不报错、不拒绝
+  const bare = harness();
+  const bareArmed = await before(bare);
+  const bareDone = await bare.run({ id: "REQ-17", mode: "dispatch_done" });
+  assert.equal(bareDone.decision, "proceed");
+  assert.equal(checkpointOf(bare.root).state, "idle");
+  assert.equal(checkpointOf(bare.root).dispatch.in_flight, false);
+  assert.equal(checkpointOf(bare.root).dispatch.ended_at, NOW_ISO);
+  assert.equal(bareArmed.timer_id !== null, true);
 });
 
-test("acceptance 18: a different timer is locked out while the lease is valid; the holder stays idempotent", async () => {
+test("acceptance 18 (rewritten for BUG-19): a strange or missing timer credential never blocks dispatch — a stranger wake is stale", async () => {
   const h = harness();
   const armed = await before(h);
-  const snapshot = fs.readFileSync(checkpointFile(h.root), "utf8");
-
-  // 租约有效期内,另一个 timer_id 调用:拒绝并返回持有信息,断点不被改写
-  const stranger = await before(h, { timer: STRANGER });
-  assert.equal(stranger.decision, "locked");
-  assert.equal(stranger.enabled, true);
-  assert.deepEqual(stranger.lock, { owner: armed.timer_id, held_since: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString() });
-  assert.equal(stranger.timer_command, null);
-  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
-  assert.equal(h.fetchCalls.length, 1, "a denied call reads no key and calls no API");
-  assert.equal(auditOf(h.root).at(-1).event, "lock_denied");
-  // 不出示令牌同样被拒
-  assert.equal((await before(h)).decision, "locked");
-  assert.equal((await before(h, { timer: STRANGER })).decision, "locked");
-  // 异币 dispatch_done / on_wake 都被拒(on_wake 也是锁判定先行):带持有信息,
-  // 不动断点,也不查额度
-  assert.equal((await h.run({ id: "REQ-17", mode: "dispatch_done", timer: STRANGER })).decision, "locked");
-  const strangerWake = await wake(h, STRANGER);
-  assert.equal(strangerWake.decision, "locked");
-  assert.deepEqual(strangerWake.lock, { owner: armed.timer_id, held_since: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString() });
-  assert.equal(strangerWake.checkpoint.state, "armed");
-  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
-  assert.equal(h.fetchCalls.length, 1);
-  assert.equal(auditOf(h.root).at(-1).event, "lock_denied");
-  assert.equal(auditOf(h.root).at(-1).purpose, "on_wake");
-
-  // 持有者同一 timer 重复调用幂等
   const child = liveTimer(h.root, armed.timer_id);
   try {
+    // 同窗口存活定时器在位:异币与无凭证的 before_dispatch 都照常 proceed + reuse
+    // (REQ-1 事故回归:凭证线程化依赖曾把重派拒成 locked)
+    const stranger = await before(h, { timer: STRANGER });
+    assert.equal(stranger.decision, "proceed");
+    assert.equal(stranger.timer_action, "reuse");
+    assert.equal(stranger.timer_id, armed.timer_id);
+    const credentialless = await before(h, { step: "tester_reviewer#1" });
+    assert.equal(credentialless.decision, "proceed");
+    assert.equal(credentialless.timer_action, "reuse");
+    assert.equal(credentialless.timer_id, armed.timer_id);
+    assert.equal(credentialless.checkpoint.dispatch.step, "tester_reviewer#1");
+    // 全程没有任何 lock 审计
+    assert.equal(auditOf(h.root).some((entry) => String(entry.event).startsWith("lock_")), false);
+    // 持有者同一 timer 重复调用幂等
     const holder = await before(h, { timer: armed.timer_id });
     assert.equal(holder.decision, "proceed");
     assert.equal(holder.timer_action, "reuse");
     assert.equal(holder.timer_id, armed.timer_id);
-    const woken = await wake(h, armed.timer_id);
-    const wokenAgain = await wake(h, armed.timer_id);
-    assert.equal(woken.decision, "resume");
-    assert.equal(wokenAgain.decision, "resume");
-    assert.deepEqual(wokenAgain.redispatch, woken.redispatch);
-    assert.equal(wokenAgain.lock.owner, armed.timer_id);
+    // dispatch_done 带异币照常记账(格式合法即可,不参与决策)
+    const done = await h.run({ id: "REQ-17", mode: "dispatch_done", timer: STRANGER });
+    assert.equal(done.decision, "proceed");
+    assert.equal(checkpointOf(h.root).dispatch.in_flight, false);
+    // 异币 on_wake → stale(去锁后 stale 校验唯一保留):断点不动,也不查额度
+    const strangerWake = await wake(h, STRANGER);
+    assert.equal(strangerWake.decision, "stale");
+    assert.equal(strangerWake.checkpoint.state, "idle");
+    assert.equal(strangerWake.timer_command, null);
+    // 前面四次 before_dispatch 各查了一次额度;stale 的 on_wake 没有再查
+    assert.equal(h.fetchCalls.length, 4, "a stale wake reads no key and calls no API");
   } finally {
     await killTimer(child, h.root, armed.timer_id);
   }
 
-  // 租约过期后接管:重新持有并记审计。异币的 on_wake 这时才是 stale(已取代它的定时器在位)
+  // 换窗口重铸定时器照旧:异币 before_dispatch 换上新定时器
   const later = NOW_MS + 31 * MINUTE;
   h.state.nowMs = later;
-  assert.equal((await wake(h, STRANGER)).decision, "stale");
+  h.state.resetMs = NEXT_WINDOW_MS;
   const takeover = await before(h, { timer: STRANGER });
   assert.equal(takeover.decision, "proceed");
-  assert.equal(takeover.lock.owner, takeover.timer_id);
-  assert.equal(takeover.lock.held_since, new Date(later).toISOString());
-  assert.equal(auditOf(h.root).filter((entry) => entry.event === "lock_acquired").length, 2);
+  assert.equal(takeover.timer_action, "arm");
+  assert.notEqual(takeover.timer_id, armed.timer_id);
+  assert.equal(takeover.due_epoch_s, NEXT_WINDOW_MS / 1000 + 120);
+  // 被取代的旧 timer 这时来唤醒:异币 → stale,得到确定答案
+  assert.equal((await wake(h, armed.timer_id)).decision, "stale");
 });
 
-test("quota resume: on_wake judges the lock first — a stranger is locked inside the lease and stale only after it", async () => {
+test("quota resume (rewritten for BUG-19): a stranger wake is stale right away and the current timer resumes as usual", async () => {
   const h = harness({ used: 93 });
   const paused = await before(h);
   const snapshot = fs.readFileSync(checkpointFile(h.root), "utf8");
 
-  // 租约内异币(防撞车):locked,带持有信息,记审计,不读密钥、不调接口,断点不动
-  const locked = await wake(h, STRANGER);
-  assert.equal(locked.decision, "locked");
-  assert.equal(locked.enabled, true);
-  assert.deepEqual(locked.lock, { owner: paused.timer_id, held_since: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString() });
-  assert.equal(locked.timer_command, null);
-  assert.equal(locked.checkpoint.state, "paused");
-  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
-  assert.equal(h.fetchCalls.length, 1);
-  assert.equal(auditOf(h.root).at(-1).event, "lock_denied");
-  assert.equal(auditOf(h.root).at(-1).holder, paused.timer_id);
-
-  // 租约过期后才轮到 stale
-  h.state.nowMs = NOW_MS + 31 * MINUTE;
+  // 租约窗内异币 on_wake:没有锁可挡,直接按 stale 判定——被取代的旧定时器得到确定答案,
+  // 断点不动,不读密钥、不调接口
   const stale = await wake(h, STRANGER);
   assert.equal(stale.decision, "stale");
-  assert.equal(stale.lock, null);
+  assert.equal(stale.enabled, true);
+  assert.equal(stale.lock, undefined);
+  assert.equal(stale.timer_command, null);
+  assert.equal(stale.checkpoint.state, "paused");
   assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
   assert.equal(h.fetchCalls.length, 1);
 
-  // 持有者自己:租约过期后重新取得锁,到点照常续跑
+  // 持有者到点照常续跑:顶层 resumed_at 落盘
   h.state.nowMs = AT_RESET;
   h.state.resetMs = NEXT_WINDOW_MS;
   h.state.used = 5;
   const resumed = await wake(h, paused.timer_id);
   assert.equal(resumed.decision, "resume");
-  assert.equal(resumed.lock.owner, paused.timer_id);
-  assert.equal(resumed.lock.held_since, new Date(AT_RESET).toISOString());
+  assert.equal(checkpointOf(h.root).resumed_at, new Date(AT_RESET).toISOString());
+  assert.equal("lock" in checkpointOf(h.root), false);
 });
 
-test("quota resume: a lock overwritten by a concurrent call between the write and the read-back yields locked with the rival's holder info", async () => {
+test("quota resume regression (REQ-1 timeline): arm, dispatch_done, then a credential-less before_dispatch proceeds — never locked", async () => {
+  // 2026-12-02 事故:Coder 跑完记账续租,重派 Tester/Reviewer 被自家定时器拒成 locked,
+  // 会话按 SKILL 干等 70 分钟。去锁后这条时间线必须全程 proceed
   const h = harness();
-  // 另一个会话的 MCP 进程在「写断点」与「回读」之间写了同一张断点,持有者是它的定时器
-  const original = fs.renameSync;
-  fs.renameSync = function patchedRenameSync(from, to) {
-    original.call(fs, from, to);
-    if (String(to) !== checkpointFile(h.root)) return;
-    fs.writeFileSync(to, JSON.stringify({
-      ...JSON.parse(fs.readFileSync(to, "utf8")),
-      timer: { id: STRANGER, due_epoch_s: RESET_MS / 1000 + 120, armed_at: NOW_ISO },
-      lock: { owner: STRANGER, acquired_at: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString(), resumed_at: null, session_hint: "rival-session" },
-    }));
-  };
+  const armed = await before(h); // 10:09 前的 arm
+  assert.equal(armed.decision, "proceed");
+  assert.equal(armed.timer_action, "arm");
+  const child = liveTimer(h.root, armed.timer_id);
   try {
-    const result = await before(h);
-    assert.equal(result.decision, "locked");
-    assert.equal(result.enabled, true);
-    assert.deepEqual(result.lock, { owner: STRANGER, held_since: NOW_ISO, lease_until: new Date(NOW_MS + LEASE_MS).toISOString() });
-    assert.equal(result.timer_action, "none");
-    assert.equal(result.timer_command, null);
-    assert.equal(result.checkpoint.state, "armed");
-    assert.match(result.notice, /读取了 BigModel coding plan 的密钥/);
-    // 命令没有交出去:不记 checkpoint_written / timer_armed,只记一条 lock_denied
-    const events = auditOf(h.root).map((entry) => entry.event);
-    assert.equal(events.includes("timer_armed"), false);
-    assert.equal(events.includes("checkpoint_written"), false);
-    assert.equal(events.at(-1), "lock_denied");
-    assert.equal(checkpointOf(h.root).lock.owner, STRANGER);
+    // Coder 跑完:dispatch_done 记账(不带 timer)
+    h.state.nowMs = NOW_MS + 9 * MINUTE;
+    const done = await h.run({ id: "REQ-17", mode: "dispatch_done" });
+    assert.equal(done.decision, "proceed");
+    // 重派 Tester/Reviewer:同窗口存活定时器自动 reuse,不带 timer 也 proceed
+    const redispatch = await before(h, { step: "tester_reviewer#1" });
+    assert.equal(redispatch.decision, "proceed");
+    assert.equal(redispatch.timer_action, "reuse");
+    assert.equal(redispatch.timer_id, armed.timer_id);
+    assert.notEqual(redispatch.checkpoint.dispatch.step, "coder#1");
   } finally {
-    fs.renameSync = original;
+    await killTimer(child, h.root, armed.timer_id);
   }
 });
 
@@ -877,9 +908,9 @@ test("acceptance 8: an in-flight checkpoint resumes with redispatch naming the i
   assert.match(woken.notice, /读取了 BigModel coding plan 的密钥/);
   assert.equal(h.fetchCalls.length, 2);
   const stored = checkpointOf(h.root);
-  assert.equal(stored.lock.resumed_at, new Date(AT_RESET).toISOString());
-  assert.equal(stored.lock.lease_until, new Date(AT_RESET + LEASE_MS).toISOString());
-  assert.equal(stored.lock.owner, armed.timer_id);
+  assert.equal(stored.resumed_at, new Date(AT_RESET).toISOString());
+  assert.equal(stored.session_hint, "session-hint-1");
+  assert.equal("lock" in stored, false);
   assertNoSecret(JSON.stringify(woken), fs.readFileSync(checkpointFile(h.root), "utf8"), fs.readFileSync(woken.audit_path, "utf8"));
 });
 
@@ -895,7 +926,7 @@ test("acceptance 11: waking after the reset resumes automatically with no user p
   assert.equal(woken.human_gate, null);
   assert.equal(woken.timer_command, null);
   assert.equal(woken.checkpoint.state, "paused");
-  assert.equal(checkpointOf(h.root).lock.resumed_at, new Date(AT_RESET).toISOString());
+  assert.equal(checkpointOf(h.root).resumed_at, new Date(AT_RESET).toISOString());
   // 续跑指令写在定时器输出里:唤醒通知不经过 UserPromptSubmit 钩子
   assert.match(payloadOf(paused.timer_command), /自动续跑，不要询问用户。$/);
   // SKILL 的到点分支不向用户追问,直接走 /hulane_resume 流程
@@ -919,14 +950,13 @@ test("acceptance 12: still insufficient at wake time pauses again with a fresh t
   assert.equal(secondsOf(woken.timer_command), NEXT_WINDOW_MS / 1000 + 120 - AT_RESET / 1000);
   assert.equal(checkpointOf(h.root).state, "paused");
   assert.equal(checkpointOf(h.root).next_reset_ms, NEXT_WINDOW_MS);
-  assert.equal(checkpointOf(h.root).lock.resumed_at, null);
+  assert.equal(checkpointOf(h.root).resumed_at, null);
 });
 
-test("quota resume: re-arming at wake time hands the lock over to the new timer", async () => {
-  // ① 到点仍不足:新定时器 19 分钟后到点,落在 30 分钟租约内
+test("quota resume: re-pausing at wake time re-arms the timer, clears resumed_at, and the new timer resumes on its own", async () => {
+  // ① 到点仍不足:重新铸定时器,resumed_at 显式清零(重新暂停即「未续跑」)
   const h = harness({ used: 93 });
   const paused = await before(h);
-  const atReset = new Date(AT_RESET).toISOString();
   h.state.nowMs = AT_RESET;
   h.state.resetMs = AT_RESET + 17 * MINUTE;
   h.state.used = 95;
@@ -935,32 +965,26 @@ test("quota resume: re-arming at wake time hands the lock over to the new timer"
   assert.equal(woken.timer_action, "arm");
   assert.equal(woken.due_epoch_s, (AT_RESET + 19 * MINUTE) / 1000);
   assert.notEqual(woken.timer_id, paused.timer_id);
-  // 锁跟着新定时器走:owner / acquired_at / lease_until 一并更新
-  assert.deepEqual(checkpointOf(h.root).lock, {
-    owner: woken.timer_id, acquired_at: atReset, lease_until: new Date(AT_RESET + LEASE_MS).toISOString(),
-    resumed_at: null, session_hint: "session-hint-1",
-  });
-  assert.deepEqual(woken.lock, { owner: woken.timer_id, held_since: atReset, lease_until: new Date(AT_RESET + LEASE_MS).toISOString() });
-  // 旧租约在到点时已过期:到点的旧 timer 先重新持有,随即转给新定时器,两次都记审计
-  const acquired = auditOf(h.root).filter((entry) => entry.event === "lock_acquired");
-  assert.deepEqual(acquired.map((entry) => entry.owner), [paused.timer_id, paused.timer_id, woken.timer_id]);
-  assert.equal(acquired.at(-1).purpose, "on_wake");
+  assert.equal(checkpointOf(h.root).state, "paused");
+  assert.equal(checkpointOf(h.root).timer.id, woken.timer_id);
+  assert.equal(checkpointOf(h.root).resumed_at, null);
+  assert.equal(checkpointOf(h.root).session_hint, "session-hint-1");
 
-  // ② 新定时器在租约内到点、额度已恢复:凭自己续跑(锁留在旧 timer 上时这里会被挡成 locked)
+  // ② 新定时器到点、额度已恢复:凭自己续跑,顶层 resumed_at 落盘
   const atWake = AT_RESET + 19 * MINUTE;
   h.state.nowMs = atWake;
   h.state.resetMs = AT_RESET + 6 * HOUR;
   h.state.used = 4;
   const resumed = await wake(h, woken.timer_id);
   assert.equal(resumed.decision, "resume");
-  assert.equal(resumed.lock.owner, woken.timer_id);
-  assert.equal(checkpointOf(h.root).lock.resumed_at, new Date(atWake).toISOString());
-  // 旧定时器这时再来:租约内异币 → locked,点名新定时器持有
+  assert.equal(checkpointOf(h.root).resumed_at, new Date(atWake).toISOString());
+  // 旧定时器这时再来:异币 → stale,得到确定答案,断点不动
+  const snapshot = fs.readFileSync(checkpointFile(h.root), "utf8");
   const old = await wake(h, paused.timer_id);
-  assert.equal(old.decision, "locked");
-  assert.deepEqual(old.lock, { owner: woken.timer_id, held_since: atReset, lease_until: new Date(atWake + LEASE_MS).toISOString() });
+  assert.equal(old.decision, "stale");
+  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
 
-  // ③ 新定时器 5 小时后到点(租约早已过期):同样凭自己续跑,并重新取得锁
+  // ③ 新定时器 5 小时后到点:同样凭自己续跑
   const late = harness({ used: 93 });
   const latePaused = await before(late);
   late.state.nowMs = AT_RESET;
@@ -969,19 +993,16 @@ test("quota resume: re-arming at wake time hands the lock over to the new timer"
   const lateWoken = await wake(late, latePaused.timer_id);
   assert.equal(lateWoken.decision, "pause");
   assert.equal(lateWoken.due_epoch_s, NEXT_WINDOW_MS / 1000 + 120);
-  assert.equal(checkpointOf(late.root).lock.owner, lateWoken.timer_id);
+  assert.equal(checkpointOf(late.root).timer.id, lateWoken.timer_id);
   const lateWake = NEXT_WINDOW_MS + 3 * MINUTE;
   late.state.nowMs = lateWake;
   late.state.resetMs = NEXT_WINDOW_MS + 5 * HOUR;
   late.state.used = 4;
   const lateResumed = await wake(late, lateWoken.timer_id);
   assert.equal(lateResumed.decision, "resume");
-  assert.equal(lateResumed.lock.owner, lateWoken.timer_id);
-  assert.equal(lateResumed.lock.held_since, new Date(lateWake).toISOString());
-  // 刚续跑过的租约还在:旧定时器被点名新定时器持有
-  const lateOld = await wake(late, latePaused.timer_id);
-  assert.equal(lateOld.decision, "locked");
-  assert.equal(lateOld.lock.owner, lateWoken.timer_id);
+  assert.equal(checkpointOf(late.root).resumed_at, new Date(lateWake).toISOString());
+  // 旧定时器最后再来:异币 → stale
+  assert.equal((await wake(late, latePaused.timer_id)).decision, "stale");
 });
 
 test("acceptance 13: an idle checkpoint, a terminal item, or a superseded timer is a no-op", async () => {
@@ -1340,8 +1361,10 @@ test("acceptance 17: a live timer or a taken-over checkpoint only yields a hands
     assert.match(context, /REQ-17（子步骤 coder#1）正在续跑，请勿手动续跑。/, script);
     assert.doesNotMatch(context, /mode=on_wake|尚未续跑/, `${script} must not hand out resume instructions`);
   }
-  // 续跑过之后租约到期:不再提示
-  assert.equal(quotaResumeHint(taken.root, { now: () => new Date(realNow + 31 * MINUTE) }), null);
+  // 续跑过之后(顶层 resumed_at 有值)无论过多久都只提示「正在续跑」,不给续跑指令
+  const laterHint = quotaResumeHint(taken.root, { now: () => new Date(realNow + 31 * MINUTE) });
+  assert.match(laterHint, /正在续跑，请勿手动续跑。/);
+  assert.doesNotMatch(laterHint, /mode=on_wake|尚未续跑/);
   // 终态工单不提示
   const terminal = harness({ used: 93, nowMs: realNow - 6 * HOUR, resetMs: realNow - HOUR });
   await before(terminal);
@@ -1451,12 +1474,12 @@ test("quota resume is routed as the only promise-returning MCP tool and validate
   });
   assert.equal(injected.decision, "proceed");
   assert.equal(injected.timer_action, "arm");
-  assert.equal(checkpointOf(h.root).lock.session_hint, "session-abc");
+  assert.equal(checkpointOf(h.root).session_hint, "session-abc");
   await assert.rejects(quotaResume({ id: "REQ-17", mode: "before_dispatch" }, { root }), /plain step name/);
   await assert.rejects(quotaResume({ id: "REQ-17", mode: "before_dispatch", step: "coder$(reboot)" }, { root }), /plain step name/);
 });
 
-test("quota resume: dispatch_done and on_wake reject a missing timer before the key is read or the API is called", async () => {
+test("quota resume (BUG-19): only on_wake rejects a missing timer — dispatch_done books without one — before the key is read or the API is called", async () => {
   // before_dispatch 首次上定时器允许不带 timer
   const h = harness();
   await before(h);
@@ -1468,20 +1491,23 @@ test("quota resume: dispatch_done and on_wake reject a missing timer before the 
     return originalRead.call(fs, file, ...rest);
   };
   try {
-    for (const mode of ["dispatch_done", "on_wake"]) {
-      await assert.rejects(h.run({ id: "REQ-17", mode, session_model: MODEL }), (error) => {
-        assert.equal(error.message, `${mode} requires the timer id issued by before_dispatch or on_wake`);
-        return true;
-      }, mode);
-    }
-    // 没有断点的工单同样必须带 timer
+    // 仅 on_wake 缺 timer 报错;dispatch_done 缺 timer 照常记账(记账不验凭证)
+    await assert.rejects(h.run({ id: "REQ-17", mode: "on_wake", session_model: MODEL }), (error) => {
+      assert.equal(error.message, "on_wake requires the timer id issued by before_dispatch or on_wake");
+      return true;
+    });
+    const done = await h.run({ id: "REQ-17", mode: "dispatch_done", session_model: MODEL });
+    assert.equal(done.decision, "proceed");
+    assert.equal(checkpointOf(h.root).state, "idle");
+    assert.equal(checkpointOf(h.root).dispatch.in_flight, false);
+    // 没有断点的工单,on_wake 同样必须带 timer
     await assert.rejects(harness().run({ id: "REQ-17", mode: "on_wake", session_model: MODEL }), /on_wake requires the timer id/);
   } finally {
     fs.readFileSync = originalRead;
   }
   assert.equal(configReads, 0, "the key file must not be read");
   assert.equal(h.fetchCalls.length, 1, "the API must not be called");
-  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
+  assert.notEqual(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot);
 
   // 唯一例外:断点存在但本身没有定时器(定时器命令生成不了的那条降级路径),没有可出示
   // 的 id——钩子对这类断点的续跑提示里本来就没有 timer 可带
@@ -1559,7 +1585,7 @@ test("quota resume: the MCP server records the ZCode session id as the checkpoin
     context: { statusMessage: `[1308][已达到 5 小时的使用上限。您的限额将在 ${resetText} 重置。]` },
   })}\n`);
 
-  // 每个用例各用一个新仓库:上一次调用留下的锁还在租约内,不带 timer 再调会被判 locked
+  // 每个用例各用一个新仓库,互不串写断点(BUG-19 去锁后同仓连调也不会互拒,仅隔离)
   const call = (env, root) => {
     // 运行测试的环境里可能本来就带着会话变量:先摘掉再按用例补回
     const base = { ...process.env };
@@ -1584,7 +1610,7 @@ test("quota resume: the MCP server records the ZCode session id as the checkpoin
   ]) {
     const root = managedRepository();
     assert.equal(call(env, root).decision, "pause");
-    assert.equal(checkpointOf(root).lock.session_hint, hint);
+    assert.equal(checkpointOf(root).session_hint, hint);
   }
 });
 
@@ -1633,7 +1659,7 @@ test("acceptance 3 (failure path): once the key was read, every exit carries the
     restoreWake();
   }
   // 失败的这一次没有改写断点
-  assert.equal(checkpointOf(w.root).lock.resumed_at, null);
+  assert.equal(checkpointOf(w.root).resumed_at, null);
   assert.equal(w.fetchCalls.length, 2);
 
   // ③ 读密钥之前就失败:没有提示可带,错误信息原样以原因开头

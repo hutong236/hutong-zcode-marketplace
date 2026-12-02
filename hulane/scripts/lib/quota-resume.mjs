@@ -1,10 +1,14 @@
-// hulane/scripts/lib/quota-resume.mjs — GLM 套餐额度预检与定时器唤醒(REQ-17)
+// hulane/scripts/lib/quota-resume.mjs — GLM 套餐额度预检与定时器唤醒(REQ-17;BUG-19 去锁)
 //
 // MCP 工具 hulane_quota_resume 的全部逻辑,三种 mode:
 //   before_dispatch  Gate A 之后每次派发子代理之前:查额度;额度不足则暂停并上
 //                    定时器,额度充足则先写「派发进行中」断点再返回定时器命令
 //   dispatch_done    派发返回后把断点记为该子步骤已完成(定时器与 pid 文件不动)
 //   on_wake          定时器退出唤醒会话后再查一次额度:足够则续跑,仍不足则重新上定时器
+//
+// 定时器是纯闹钟(BUG-19):上定时器与记账都不因凭证缺失被拒——派发路径全面去锁,
+// 防撞车降级为钩子提示 + SKILL 单写者规则的软约束。on_wake 保留 timer 匹配校验
+// (出示的 timer 不是断点当前定时器 → stale)。
 //
 // 密钥安全:密钥只在本进程内存里存在一次调用的时长——不落盘、不进审计/断点/
 // 结果/错误信息,也不走命令行(命令行带密钥会出现在进程列表里)。每次读密钥当场
@@ -31,13 +35,11 @@ import { isTerminalState } from "./state-machine.mjs";
 import { findControlRoot, readStore } from "./state-store.mjs";
 import {
   CHECKPOINT_SCHEMA_VERSION,
-  LOCK_LEASE_MS,
   appendAudit,
   auditPath,
   checkpointPath,
   isLiveCheckpoint,
   isTimerAlive,
-  lockView,
   quotaResumeDir,
   readCheckpoint,
   readConfig,
@@ -301,69 +303,6 @@ function markTimerRejected(base) {
   if (!base.degraded) base.degraded = "timer_command_rejected";
 }
 
-// ── 锁(§4.5)────────────────────────────────────────────────────────────────
-
-// 持有者 = 最近一次为本单上定时器的 timer_id(lock.owner 始终跟随 timer.id),租约
-// 30 分钟。出示的 timer 等于持有者且租约有效 → 通过并续租;不等且租约有效 → 拒绝;
-// 没有锁或租约过期 → 本次调用重新持有
-function lockVerdict(existing, presented, nowMs) {
-  const lock = existing?.lock;
-  const leaseUntil = Date.parse(lock?.lease_until ?? "");
-  const leaseValid = Boolean(lock?.owner) && Number.isFinite(leaseUntil) && leaseUntil > nowMs;
-  if (!leaseValid) return { allowed: true, renew: false };
-  if (presented && presented === lock.owner) return { allowed: true, renew: true };
-  return { allowed: false, holder: lockView(lock) };
-}
-
-// 续租或新铸。新铸(无锁/过期/换了定时器)时 acquired_at 重记、resumed_at 清零;
-// acquired 表示本次调用新取得锁(需要记审计),没有定时器 id 就没有锁可持
-function leaseFor({ existing, ownerId, nowDate, renew, sessionHint }) {
-  const leaseUntil = new Date(nowDate.getTime() + LOCK_LEASE_MS).toISOString();
-  const continued = renew && Boolean(ownerId) && existing?.lock?.owner === ownerId;
-  return {
-    acquired: !continued && Boolean(ownerId),
-    lock: continued
-      ? { ...existing.lock, lease_until: leaseUntil, session_hint: sessionHint }
-      : { owner: ownerId, acquired_at: nowDate.toISOString(), lease_until: leaseUntil, resumed_at: null, session_hint: sessionHint },
-  };
-}
-
-// 锁判定与审计,三个 mode 共用同一套:租约有效且出示的不是持有者 → 被拒,记审计
-// lock_denied;调用方返回 locked,不读密钥、不调接口
-function judgeLock(ctx, item, existing, presented) {
-  const verdict = lockVerdict(existing, presented, ctx.now().getTime());
-  if (!verdict.allowed) {
-    audit(ctx, {
-      event: "lock_denied", item, purpose: ctx.mode,
-      holder: verdict.holder.owner, held_since: verdict.holder.held_since, lease_until: verdict.holder.lease_until,
-    });
-  }
-  return verdict;
-}
-
-// locked 结果:带持有信息,断点原样不动
-function lockedResult(ctx, existing, enabled, holder) {
-  return resultEnvelope(ctx.root, { ...enabled, decision: "locked", lock: holder, checkpoint: checkpointView(ctx.root, existing) });
-}
-
-function leaseAudit(ctx, item, lease) {
-  if (lease.acquired) audit(ctx, { event: "lock_acquired", item, purpose: ctx.mode, owner: lease.lock.owner });
-  return lease.lock;
-}
-
-// 判定通过后续租或新铸:断点里的当前定时器就是持有者(出示的 timer 已校验过)
-function renewLock(ctx, existing, verdict) {
-  return leaseAudit(ctx, existing.item, leaseFor({
-    existing, ownerId: existing.timer?.id ?? null, nowDate: ctx.now(), renew: verdict.renew, sessionHint: ctx.sessionHint,
-  }));
-}
-
-// 锁随定时器转移:为换上的新定时器重新铸锁,owner / acquired_at / lease_until 一并更新。
-// 没有定时器 id 就没有锁可持(owner 为空)
-function transferLock(ctx, item, ownerId, nowDate) {
-  return leaseAudit(ctx, item, leaseFor({ ownerId, nowDate, renew: false, sessionHint: ctx.sessionHint }));
-}
-
 // ── 密钥兜底清洗────────────────────────────────────────────────────────────
 
 function secretForms(secret) {
@@ -428,7 +367,6 @@ function resultEnvelope(root, fields) {
     checkpoint: null,
     redispatch: null,
     human_gate: null,
-    lock: null,
     audit_path: auditPath(root),
     ...fields,
   };
@@ -439,42 +377,11 @@ function persistedView(file, checkpoint) {
   return { path: file, state: checkpoint.state, dispatch: checkpoint.dispatch };
 }
 
-// 写断点后回读发现锁已被并发调用改写时用的信号:不是内部错误,把 locked 结果原样带出去
-class LockLost extends Error {
-  constructor(result) {
-    super("quota lock was taken over by a concurrent call");
-    this.result = result;
-  }
-}
-
-// 写后回读一次:回读到的持有者不是刚写进去的,说明另一个 MCP 进程(另一个会话)在读写
-// 之间接管了这一单。回读不出来就不核对——不把一次写成功的调用变成报错
-function concurrentHolder(ctx, written) {
-  let stored;
-  try {
-    stored = readCheckpoint(ctx.root, written.item);
-  } catch {
-    return null;
-  }
-  const holder = lockView(stored?.lock);
-  return holder && holder.owner !== (written.lock?.owner ?? null) ? { holder, stored } : null;
-}
-
-// 写断点并记审计(checkpoint_written;上/复用定时器时再记 timer_armed)。锁已被别人
-// 改写时不记这两条审计、不交出定时器命令,按 locked 带上对方的持有信息返回
+// 写断点并记审计(checkpoint_written;上/复用定时器时再记 timer_armed)。
+// BUG-19 去锁:不再写后回读核对持有者——并发防护由 planTimer 的 isTimerAlive
+// 复用(凭证无关)与 on_wake 的 stale 校验兜底
 function persistCheckpoint(ctx, checkpoint, timerAction) {
   const file = writeCheckpoint(ctx.root, scrubValue(checkpoint, ctx.secret));
-  const rival = concurrentHolder(ctx, checkpoint);
-  if (rival) {
-    audit(ctx, {
-      event: "lock_denied", item: checkpoint.item, purpose: ctx.mode,
-      holder: rival.holder.owner, held_since: rival.holder.held_since, lease_until: rival.holder.lease_until,
-    });
-    throw new LockLost(resultEnvelope(ctx.root, {
-      enabled: ctx.enablement.enabled, reason: ctx.enablement.reason,
-      decision: "locked", lock: rival.holder, checkpoint: checkpointView(ctx.root, rival.stored),
-    }));
-  }
   audit(ctx, { event: "checkpoint_written", item: checkpoint.item, purpose: ctx.mode, state: checkpoint.state, step: checkpoint.dispatch.step });
   if (timerAction === "arm" || timerAction === "reuse") {
     audit(ctx, {
@@ -485,16 +392,16 @@ function persistCheckpoint(ctx, checkpoint, timerAction) {
   return persistedView(file, checkpoint);
 }
 
-// 断点收尾:state=idle、清掉进行中标记,锁沿用本次调用已取得的租约。人工门禁与
-// 非 GLM 会话接手时用——在办断点留着会让钩子反复提示续跑
-function settleCheckpoint(ctx, existing, lock) {
+// 断点收尾:state=idle、清掉进行中标记。人工门禁与非 GLM 会话接手时用——在办
+// 断点留着会让钩子反复提示续跑
+function settleCheckpoint(ctx, existing) {
   const nowDate = ctx.now();
   const settled = {
     ...existing,
     state: "idle",
     session_model: ctx.sessionModel ?? existing.session_model,
     dispatch: { ...existing.dispatch, in_flight: false, ended_at: nowDate.toISOString() },
-    lock,
+    session_hint: ctx.sessionHint,
     updated_at: nowDate.toISOString(),
   };
   const file = writeCheckpoint(ctx.root, scrubValue(settled, ctx.secret));
@@ -565,9 +472,8 @@ async function beforeDispatch(ctx, args, existing, enablement) {
   if (!enablement.enabled) {
     return resultEnvelope(root, { enabled: false, reason: enablement.reason, decision: "proceed" });
   }
-  // 锁先于读密钥:被拒的调用不读密钥、不调接口
-  const verdict = judgeLock(ctx, args.id, existing, args.timer ?? null);
-  if (!verdict.allowed) return lockedResult(ctx, existing, { enabled: true, reason: "ok" }, verdict.holder);
+  // BUG-19 去锁:before_dispatch 不验凭证——同窗口已有存活定时器时 reuse(带不带
+  // timer 都一样),否则 arm。args.timer 只是可选的唤醒关联信息,不参与任何判定
 
   const reading = await checkQuota(ctx, args.id);
   const base = { enabled: true, reason: "ok", quota: reading.quota, degraded: reading.degraded };
@@ -592,8 +498,6 @@ async function beforeDispatch(ctx, args, existing, enablement) {
 
   if (quotaInsufficient(reading.quota, enablement.config.threshold_pct, nowDate.getTime())) {
     // 额度暂停:定时器保留——同窗口进程存活则 reuse,否则重新上
-    const lease = leaseFor({ existing, ownerId: plan.timer?.id ?? null, nowDate, renew: verdict.renew, sessionHint: ctx.sessionHint });
-    if (lease.acquired) audit(ctx, { event: "lock_acquired", item: args.id, purpose: ctx.mode, owner: lease.lock.owner });
     const paused = {
       schema_version: CHECKPOINT_SCHEMA_VERSION,
       item: args.id,
@@ -603,7 +507,8 @@ async function beforeDispatch(ctx, args, existing, enablement) {
       item_status_at_arm: readItem(root, args.id).item?.status ?? null,
       next_reset_ms: nextResetMs,
       timer: plan.timer,
-      lock: lease.lock,
+      session_hint: ctx.sessionHint,
+      resumed_at: null,
       updated_at: nowDate.toISOString(),
     };
     const view = persistCheckpoint(ctx, paused, plan.action);
@@ -615,14 +520,11 @@ async function beforeDispatch(ctx, args, existing, enablement) {
       due_epoch_s: plan.timer?.due_epoch_s ?? null,
       timer_command: plan.command,
       checkpoint: view,
-      lock: lockView(paused.lock),
     });
   }
 
   // 额度充足:先写「派发进行中」断点,再返回定时器命令。拿不到定时器时不留在办标记
   if (!plan.timer) return resultEnvelope(root, { ...base, decision: "proceed" });
-  const lease = leaseFor({ existing, ownerId: plan.timer.id, nowDate, renew: verdict.renew, sessionHint: ctx.sessionHint });
-  if (lease.acquired) audit(ctx, { event: "lock_acquired", item: args.id, purpose: ctx.mode, owner: lease.lock.owner });
   const armed = {
     schema_version: CHECKPOINT_SCHEMA_VERSION,
     item: args.id,
@@ -632,7 +534,8 @@ async function beforeDispatch(ctx, args, existing, enablement) {
     item_status_at_arm: readItem(root, args.id).item?.status ?? null,
     next_reset_ms: nextResetMs,
     timer: plan.timer,
-    lock: lease.lock,
+    session_hint: ctx.sessionHint,
+    resumed_at: null,
     updated_at: nowDate.toISOString(),
   };
   const view = persistCheckpoint(ctx, armed, plan.action);
@@ -644,7 +547,6 @@ async function beforeDispatch(ctx, args, existing, enablement) {
     due_epoch_s: plan.timer.due_epoch_s,
     timer_command: plan.command,
     checkpoint: view,
-    lock: lockView(armed.lock),
   });
 }
 
@@ -655,15 +557,14 @@ function dispatchDone(ctx, args, existing, enablement) {
   if (!existing || existing.dispatch.in_flight !== true) {
     return resultEnvelope(root, { ...enabled, decision: "noop", checkpoint: checkpointView(root, existing) });
   }
-  const verdict = judgeLock(ctx, args.id, existing, args.timer ?? null);
-  if (!verdict.allowed) return lockedResult(ctx, existing, enabled, verdict.holder);
+  // BUG-19 去锁:记账不验凭证——args.timer 带了也只验过格式,不参与决策
   // 只更新断点:定时器命令与 pid 文件都不动——提前撤掉等于白唤醒一次
   const nowDate = now();
   const done = {
     ...existing,
     state: "idle",
     dispatch: { ...existing.dispatch, in_flight: false, ended_at: nowDate.toISOString() },
-    lock: renewLock(ctx, existing, verdict),
+    session_hint: ctx.sessionHint,
     updated_at: nowDate.toISOString(),
   };
   const file = writeCheckpoint(root, scrubValue(done, ctx.secret));
@@ -672,7 +573,6 @@ function dispatchDone(ctx, args, existing, enablement) {
     ...enabled,
     decision: "proceed",
     checkpoint: persistedView(file, done),
-    lock: lockView(done.lock),
   });
 }
 
@@ -681,13 +581,8 @@ async function onWake(ctx, args, existing, enablement) {
   const enabled = { enabled: enablement.enabled, reason: enablement.reason };
   if (!existing) return resultEnvelope(root, { ...enabled, decision: "noop" });
 
-  // 锁判定先行,与 before_dispatch 同一套:租约有效且出示的不是持有者 → locked。
-  // 它排在 stale 之前——被取代的旧定时器在租约期内来唤醒,如实告诉它「已被谁接手」
-  const verdict = judgeLock(ctx, args.id, existing, args.timer ?? null);
-  if (!verdict.allowed) return lockedResult(ctx, existing, enabled, verdict.holder);
-
-  // 租约过期或没有锁之后才轮到这条:出示的 timer 不是断点里的当前定时器 → 已被
-  // 更新的定时器取代,断点不动
+  // BUG-19 去锁后 stale 校验唯一保留:出示的 timer 不是断点里的当前定时器 → 已被
+  // 更新的定时器取代,断点不动。被取代的旧定时器与当前定时器各自唤醒都得到确定答案
   if ((args.timer ?? null) !== (existing.timer?.id ?? null)) {
     return resultEnvelope(root, { ...enabled, decision: "stale", checkpoint: checkpointView(root, existing) });
   }
@@ -705,8 +600,6 @@ async function onWake(ctx, args, existing, enablement) {
   // 断点无在办事项
   if (!isLiveCheckpoint(existing)) return resultEnvelope(root, { ...enabled, decision: "noop", checkpoint: checkpointView(root, existing) });
 
-  const lock = renewLock(ctx, existing, verdict);
-
   // 人工门禁:点名并停下,不产生任何事件。断点收尾,后续派发再由 before_dispatch 重新上定时器
   const gate = humanGateOf(item);
   if (gate) {
@@ -714,8 +607,7 @@ async function onWake(ctx, args, existing, enablement) {
       ...enabled,
       decision: "stop",
       human_gate: gate,
-      checkpoint: settleCheckpoint(ctx, existing, lock),
-      lock: lockView(lock),
+      checkpoint: settleCheckpoint(ctx, existing),
     });
   }
 
@@ -729,8 +621,7 @@ async function onWake(ctx, args, existing, enablement) {
       ...enabled,
       decision: "proceed",
       redispatch,
-      checkpoint: settleCheckpoint(ctx, existing, lock),
-      lock: lockView(lock),
+      checkpoint: settleCheckpoint(ctx, existing),
     });
   }
 
@@ -751,18 +642,15 @@ async function onWake(ctx, args, existing, enablement) {
       payloadFor,
     });
     if (plan.rejected) markTimerRejected(base);
-    // 锁跟随定时器:铸了新定时器就把持有者转过去——否则新定时器在租约内到点时,会被
-    // 旧 timer 的锁挡在门外。复用同一定时器则沿用刚续的租约;没有定时器可持就没有锁
-    const pausedLock = (plan.timer?.id ?? null) === (lock.owner ?? null)
-      ? lock
-      : transferLock(ctx, args.id, plan.timer?.id ?? null, nowDate);
+    // 重新暂停即「未续跑」:resumed_at 显式清零,钩子按未续跑口径提示
     const paused = {
       ...existing,
       state: "paused",
       session_model: args.session_model ?? existing.session_model,
       next_reset_ms: nextResetMs,
       timer: plan.timer,
-      lock: pausedLock,
+      session_hint: ctx.sessionHint,
+      resumed_at: null,
       updated_at: nowDate.toISOString(),
     };
     const view = persistCheckpoint(ctx, paused, plan.action);
@@ -774,19 +662,19 @@ async function onWake(ctx, args, existing, enablement) {
       due_epoch_s: plan.timer?.due_epoch_s ?? null,
       timer_command: plan.command,
       checkpoint: view,
-      lock: lockView(paused.lock),
     });
   }
 
-  // 额度足够:续跑。状态保持,记 resumed_at 并续租——租约期内钩子提示「正在续跑」
+  // 额度足够:续跑。状态保持,断点顶层记 resumed_at——钩子提示「正在续跑」
   const resumed = {
     ...existing,
     session_model: args.session_model ?? existing.session_model,
-    lock: { ...lock, resumed_at: nowDate.toISOString() },
+    session_hint: ctx.sessionHint,
+    resumed_at: nowDate.toISOString(),
     updated_at: nowDate.toISOString(),
   };
   const view = persistCheckpoint(ctx, resumed, null);
-  return resultEnvelope(root, { ...base, decision: "resume", redispatch, checkpoint: view, lock: lockView(resumed.lock) });
+  return resultEnvelope(root, { ...base, decision: "resume", redispatch, checkpoint: view });
 }
 
 // ── 工具入口────────────────────────────────────────────────────────────────
@@ -804,21 +692,22 @@ function timerlessCheckpoint(root, id) {
 
 // hulane_quota_resume 的实现。deps 可注入:root/cwd(控制根)、fetch、configFile
 // (ZCode 配置路径)、logDir(ZCode 日志目录)、now、timeoutMs、sessionId(尽力记进
-// lock.session_hint,不参与判定)
+// 断点顶层 session_hint,纯诊断字段,不参与判定)
 export async function quotaResume(args, deps = {}) {
   const mode = args?.mode;
   if (!QUOTA_MODES.includes(mode)) throw new Error(`Unsupported quota resume mode: ${mode}`);
   if (!ITEM_ID_PATTERN.test(String(args.id ?? ""))) throw new Error("Invalid Work Item id for quota resume");
+  // timer 带了就验格式,但只是可选的唤醒关联信息,不参与任何决策(BUG-19 去锁)
   if (args.timer != null && args.timer !== "" && !TIMER_ID_PATTERN.test(String(args.timer))) throw new Error("Invalid quota resume timer id");
   if (mode === "before_dispatch" && !STEP_PATTERN.test(String(args.step ?? ""))) {
     throw new Error("before_dispatch requires a plain step name such as coder#1");
   }
 
   const root = deps.root ?? findControlRoot(deps.cwd ?? process.cwd());
-  // dispatch_done 与 on_wake 必须出示 timer:缺了它,租约期内只会得到一个莫名的 locked。
-  // 校验只读断点,不读密钥、不调接口。唯一例外是断点存在但本身没有定时器,没有可出示
-  // 的 id;before_dispatch 首次上定时器时允许不带
-  if (mode !== "before_dispatch" && !TIMER_ID_PATTERN.test(String(args.timer ?? "")) && !timerlessCheckpoint(root, args.id)) {
+  // 仅 on_wake 必须出示 timer:唤醒 payload 里印着 timer id,丢了它说明这不是一次
+  // 定时器唤醒,不该被当成续跑处理。校验只读断点,不读密钥、不调接口。唯一例外是
+  // 断点存在但本身没有定时器(定时器命令生成不了的那条降级路径),没有可出示的 id
+  if (mode === "on_wake" && !TIMER_ID_PATTERN.test(String(args.timer ?? "")) && !timerlessCheckpoint(root, args.id)) {
     throw new Error(`${mode} requires the timer id issued by before_dispatch or on_wake`);
   }
 
@@ -853,11 +742,6 @@ export async function quotaResume(args, deps = {}) {
     outcome.notice = ctx.keyRead ? KEY_READ_NOTICE : null;
     return scrubValue(outcome, ctx.secret);
   } catch (error) {
-    if (error instanceof LockLost) {
-      // 写后被并发调用改写不是内部错误:locked 结果照常带上读密钥提示
-      error.result.notice = ctx.keyRead ? KEY_READ_NOTICE : null;
-      return scrubValue(error.result, ctx.secret);
-    }
     const message = scrubText(error?.message ?? String(error), ctx.secret);
     const notice = ctx.keyRead ? KEY_READ_NOTICE : null;
     if (mode === "on_wake") {

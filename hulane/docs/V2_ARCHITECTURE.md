@@ -27,7 +27,7 @@ V2 separates orchestration, authority, execution, and evidence.
 | `hulane_authorize` | Issue one state-bound token for push/tag; merge and Issue close are state-verified by the guard |
 | `hulane_verify_delivery` | Cross-check merged SHA, Actions, Release, GHCR, SBOM and provenance |
 | `hulane_record_specs_synced` | Validate the delta-touched capability main specs in the merged_sha tree (full-tree fallback without delta specs/ snapshots), then record specs_synced |
-| `hulane_quota_resume` | GLM quota pre-check and timer resume (BigModel coding plan GLM sessions only): `before_dispatch` reads the coding-plan key once, queries the quota API, and answers proceed with a background timer command or pause; `dispatch_done` closes the step; `on_wake` re-checks the quota and answers resume / pause / noop / stale / stop / locked. Never blocks the pipeline |
+| `hulane_quota_resume` | GLM quota pre-check and timer resume (BigModel coding plan GLM sessions only): `before_dispatch` reads the coding-plan key once, queries the quota API, and answers proceed with a background timer command or pause; `dispatch_done` closes the step; `on_wake` re-checks the quota and answers resume / pause / noop / stale / stop. Never blocks the pipeline |
 
 The stdio server supports current stateless MCP discovery (`2026-07-28`) and
 legacy initialization-based clients. Tool input is validated in the server,

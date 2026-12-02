@@ -66,7 +66,7 @@ async function handle(message) {
     const inputErrors = validateInput(definition.inputSchema, message.params?.arguments ?? {});
     if (inputErrors.length) return failure(message.id, -32602, `Invalid tool input: ${inputErrors.join("; ")}`);
     try {
-      // 会话 id 仅用于尽力记进额度续跑断点的 lock.session_hint(不参与判定);ZCode 环境里
+      // 会话 id 仅用于尽力记进额度续跑断点的 session_hint(不参与判定);ZCode 环境里
       // 没有对应环境变量时为 null,行为与此前一致
       const value = await callTool(message.params?.name, message.params?.arguments ?? {}, {
         cwd: process.cwd(), pluginRoot, sessionId: process.env.ZCODE_SESSION_ID ?? process.env.CLAUDE_SESSION_ID ?? null,
