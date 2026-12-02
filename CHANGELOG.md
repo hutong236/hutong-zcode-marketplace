@@ -3,6 +3,12 @@
 All notable changes to `hulane` (formerly `cmdb-dev`) are recorded here.
 Versions follow Semantic Versioning.
 
+## [3.15.0] - 2026-12-02
+
+### Changed
+
+- 定时器去锁化（BUG-19）：定时器降级为纯闹钟——派发路径（before_dispatch / dispatch_done）全面去锁，`decision=locked` 全仓消灭；同额度窗口已有存活定时器时 `before_dispatch` 凭证无关直接 `reuse`，`dispatch_done` 缺 timer 照常记账；`on_wake` 保留 timer 匹配校验（不匹配 → stale）；锁九件套（judgeLock/租约/lock 审计/写后回读校验）整体移除，防撞车降级为钩子提示 + SKILL 单写者规则软约束；钩子提示收敛三态；`resumed_at`/`session_hint` 迁断点顶层，旧锁格式断点向后容忍。解除「派发完被自家定时器锁住干等」问题（hulane-opencode REQ-1 实证：Coder 跑完后重派被自家定时器拒绝，白等约 70 分钟）。lifecycle 规格 MODIFIED 两条需求（13 条不变，场景 64→66）。schema、authorization、guard、状态机零改动。
+
 ## [3.14.0] - 2026-12-01
 
 ### Added
