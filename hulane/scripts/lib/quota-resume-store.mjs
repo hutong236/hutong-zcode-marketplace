@@ -208,15 +208,26 @@ export function appendAudit(root, entry) {
   }
 }
 
-function formatTime(ms) {
-  return new Date(ms).toISOString();
+// 重置时刻按北京时间展示,与 1308 文案同一口径。定时器 payload 与钩子提示共用这一份
+// (BUG-20 从 quota-resume.mjs 搬来):钩子提示原先用 UTC ISO,20:46Z 实际是次日 04:46,
+// 用户和模型都容易读错 8 小时
+export function formatBeijing(ms) {
+  const shifted = new Date(ms + 8 * 60 * 60 * 1000);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} `
+    + `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())} +08:00`;
 }
 
 // 钩子共用的摘要函数:扫描在办断点并拼出一段提示,没有在办断点返回 null。
-// 三条分支按序判定(BUG-19 去锁后的三态):
-//   ① 定时器进程存活且未到 next_reset_ms + 宽限 → 「已由定时器接手」,不给续跑指令
+// 三条分支按序判定(BUG-19 去锁后的三态;BUG-20 起 ① 按断点状态分流):
+//   ① 定时器进程存活且未到 next_reset_ms + 宽限 → 都不给续跑指令,但按断点状态分两种说法:
+//      · state=paused(额度不足,确实在等定时器到点续跑)→ 「已由定时器接手」+ 到点时刻
+//      · 其余在办断点(state≠paused 且 in_flight=true,子代理正在正常跑)→ 「派发进行中;定时器只是
+//        到点闹钟,不接管也不打断」——这个状态下定时器只是闹钟,说「已接手」会让编排者
+//        把正常跑着的派发当成卡死,再把「等定时器唤醒」当成解卡选项报给用户
 //   ② 断点顶层 resumed_at 有值 → 「正在续跑」,不给续跑指令(含「已续跑过不再提示」)
 //   ③ 其余(定时器进程已不在,或已过重置时刻加宽限,且未续跑) → 注入自动续跑提示(工单号、子步骤、timer_id)
+// 在役提示里的时刻一律走 formatBeijing(北京时间),不输出 UTC ISO。
 // 开关与工具同源:config.json 的 enabled=false 时钩子也不输出任何提示。
 // 只读几个小 JSON、探测进程、拼文本:不读密钥、不调接口、不联网。
 export function quotaResumeHint(root, { now = () => new Date() } = {}) {
@@ -239,7 +250,14 @@ export function quotaResumeHint(root, { now = () => new Date() } = {}) {
     // ① 定时器仍在役:进程存活且未到 next_reset_ms + 宽限
     if (timerId && dueMs !== null && checkpoint.next_reset_ms !== null
       && nowMs < checkpoint.next_reset_ms + graceMs && isTimerAlive(root, timerId)) {
-      hints.push(`[hulane 额度续跑] 工单 ${checkpoint.item}（子步骤 ${step}）已由定时器接手（timer_id ${timerId}），将于 ${formatTime(dueMs)} 自动续跑，请勿手动续跑。`);
+      // 同样是「定时器在役」,两种断点的处境相反,不能给同一句话(BUG-20):paused 是
+      // 额度不足、确实在等定时器到点续跑;in_flight 是子代理正在正常跑,定时器只是闹钟。
+      // paused 优先:唤醒后额度仍不足而重新暂停的断点还带着旧的 in_flight 标记,但
+      // 「额度不足、等定时器」才是它当下的事实
+      const handsOff = checkpoint.state === "paused"
+        ? `已由定时器接手（timer_id ${timerId}），将于 ${formatBeijing(dueMs)} 自动续跑，请勿手动续跑。`
+        : `派发进行中；定时器 ${timerId} 只是到点闹钟（${formatBeijing(dueMs)}），不接管也不打断当前流程，请勿重复派发。`;
+      hints.push(`[hulane 额度续跑] 工单 ${checkpoint.item}（子步骤 ${step}）${handsOff}`);
       continue;
     }
     // ② 已续跑(resumed_at 有值):正在续跑的断点不再注入续跑指令

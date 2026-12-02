@@ -24,6 +24,7 @@ import {
   quotaResume,
 } from "../hulane/scripts/lib/quota-resume.mjs";
 import {
+  formatBeijing,
   isTimerAlive,
   quotaResumeHint,
   readCheckpoint,
@@ -1328,28 +1329,75 @@ test("acceptance 16: without a live checkpoint neither hook reads the key, calls
   assert.deepEqual(imports, ["node:process", "../scripts/lib/state-store.mjs", "../scripts/lib/quota-resume-store.mjs"]);
 });
 
-test("acceptance 17: a live timer or a taken-over checkpoint only yields a hands-off hint without resume instructions", async () => {
+// 在役提示(定时器在役 / 已续跑)里的时刻口径:北京时间 YYYY-MM-DD HH:mm:ss +08:00。
+// TIME_TOKEN 抓出任何「日期 + 时间(可选偏移)」形态的片段——UTC ISO
+// (2026-12-02T20:46:32.000Z)也会被抓到,再逐个要求是北京时间形态;措辞以后怎么改,
+// UTC 都藏不住。偏移量前允许一个空格:北京时间格式里秒与 +08:00 之间就隔着它
+const BEIJING_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \+08:00$/;
+const TIME_TOKEN = /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s?(?:Z|[+-]\d{2}:\d{2}))?/g;
+const UTC_ISO = /T\d{2}:\d{2}:\d{2}(\.\d+)?Z/;
+
+// 不依赖 formatBeijing 的另一条算法:时刻整体加 8 小时后按 UTC 拆出来,就是北京时间
+const beijingOf = (ms) => `${new Date(ms + 8 * HOUR).toISOString().slice(0, 19).replace("T", " ")} +08:00`;
+
+// 一条提示里的时刻全是北京时间形态、全文不含 UTC ISO。期望的时刻个数也钉死,
+// 防「提示里根本没出现时刻」让前两项检查空转
+function assertBeijingTimes(label, hint, expectedTimes) {
+  const tokens = hint.match(TIME_TOKEN) ?? [];
+  assert.equal(tokens.length, expectedTimes, `${label}: 提示里的时刻个数`);
+  for (const token of tokens) assert.match(token, BEIJING_TIME, `${label}: ${token} 必须是北京时间`);
+  assert.doesNotMatch(hint, UTC_ISO, `${label}: 提示里不得出现 UTC ISO`);
+}
+
+test("acceptance 17: a paused checkpoint with a live timer only yields a hands-off \"taken over by the timer\" hint", async () => {
   const realNow = Date.now();
-  // 定时器进程存活且未到点
+  // state=paused:额度不足,确实在等定时器到点续跑;定时器进程存活且未到点
   const h = harness({ used: 93, nowMs: realNow, resetMs: realNow + 2 * HOUR });
   const paused = await before(h);
+  assert.equal(paused.decision, "pause");
   const child = liveTimer(h.root, paused.timer_id);
   try {
     for (const [script] of HOOKS) {
       const context = contextOf(runHook(script, h.root, "UserPromptSubmit"));
       assert.match(context, /REQ-17（子步骤 coder#1）已由定时器接手（timer_id [0-9a-f]{16}），将于 .+ 自动续跑，请勿手动续跑。/, script);
+      // 不给续跑指令,也不串成「派发进行中」的说法(那是子代理正在正常跑时的提示)
       assert.doesNotMatch(context, /mode=on_wake|尚未续跑/, `${script} must not hand out resume instructions`);
+      assert.doesNotMatch(context, /派发进行中|请勿重复派发/, `${script} 不得把额度暂停说成派发进行中`);
     }
-    // 派发进行中 + 定时器在役:同样只提示已接手
-    h.state.used = 40;
-    const armed = await before(h, { timer: paused.timer_id });
-    assert.equal(armed.timer_action, "reuse");
-    assert.match(contextOf(runHook("quota-prompt.mjs", h.root, "UserPromptSubmit")), /已由定时器接手/);
   } finally {
     await killTimer(child, h.root, paused.timer_id);
   }
+});
 
-  // 断点已被接手:租约有效且已续跑
+test("acceptance 17: an in-flight dispatch with a live timer only yields an \"in progress\" hint and never claims timer takeover", async () => {
+  const realNow = Date.now();
+  // REQ-3 事故的形态:子代理正在正常跑,定时器只是到点闹钟。先额度暂停并让定时器进程
+  // 存活,再把额度拨回充足、带原 timer 重新 before_dispatch——同一额度窗口 reuse 同一个
+  // 定时器,断点变为派发进行中
+  const h = harness({ used: 93, nowMs: realNow, resetMs: realNow + 2 * HOUR });
+  const paused = await before(h);
+  const child = liveTimer(h.root, paused.timer_id);
+  try {
+    h.state.used = 40;
+    const armed = await before(h, { timer: paused.timer_id });
+    assert.equal(armed.timer_action, "reuse");
+    assert.equal(armed.decision, "proceed");
+    assert.equal(readCheckpoint(h.root, "REQ-17").dispatch.in_flight, true);
+    for (const [script] of HOOKS) {
+      const context = contextOf(runHook(script, h.root, "UserPromptSubmit"));
+      assert.match(context, /REQ-17（子步骤 coder#1）派发进行中；定时器 [0-9a-f]{16} 只是到点闹钟（.+），不接管也不打断当前流程，请勿重复派发。/, script);
+      // 说「已由定时器接手」会让编排者把正常跑着的派发当成卡死(BUG-20 修的就是这句)
+      assert.doesNotMatch(context, /已由定时器接手/, `${script} 不得声称定时器接手了正在跑的派发`);
+      assert.doesNotMatch(context, /mode=on_wake|尚未续跑/, `${script} must not hand out resume instructions`);
+    }
+  } finally {
+    await killTimer(child, h.root, paused.timer_id);
+  }
+});
+
+test("acceptance 17: a resumed checkpoint (resumed_at set) only yields a \"resuming\" hint without resume instructions", async () => {
+  const realNow = Date.now();
+  // 断点已被接手:on_wake 时额度充足,断点顶层记下 resumed_at
   const taken = harness({ used: 93, nowMs: realNow, resetMs: realNow + 2 * HOUR });
   const takenPaused = await before(taken);
   taken.state.nowMs = realNow;
@@ -1370,6 +1418,73 @@ test("acceptance 17: a live timer or a taken-over checkpoint only yields a hands
   await before(terminal);
   setItemStatus(terminal.root, "abandoned");
   assert.equal(runHook("quota-prompt.mjs", terminal.root, "UserPromptSubmit").stdout, "");
+});
+
+test("quota resume (BUG-20): hands-off hints render times in Beijing time and never emit UTC ISO strings", async () => {
+  // formatBeijing 从工具模块搬到 store 并导出:2026-12-02T20:46:32.000Z 是北京时间
+  // 次日 04:46(跨日 + 8 小时,最容易读错的一组)
+  assert.equal(formatBeijing(1796244392000), "2026-12-03 04:46:32 +08:00");
+
+  const realNow = Date.now();
+  // 额度暂停 → 派发进行中:同一个存活定时器,两条在役提示各带一个到点时刻
+  const h = harness({ used: 93, nowMs: realNow, resetMs: realNow + 2 * HOUR });
+  const paused = await before(h);
+  const child = liveTimer(h.root, paused.timer_id);
+  try {
+    const pausedHint = quotaResumeHint(h.root, { now: () => new Date(realNow) });
+    h.state.used = 40;
+    const armed = await before(h, { timer: paused.timer_id });
+    assert.equal(armed.timer_action, "reuse");
+    const inFlightHint = quotaResumeHint(h.root, { now: () => new Date(realNow) });
+    // 展示的是定时器的到点时刻(重置时刻 + 缺省 2 分钟宽限),不是重置时刻本身
+    const dueMs = armed.due_epoch_s * 1000;
+    assert.equal(armed.due_epoch_s, Math.floor((realNow + 2 * HOUR) / 1000) + 2 * 60);
+    assertBeijingTimes("额度暂停", pausedHint, 1);
+    assertBeijingTimes("派发进行中", inFlightHint, 1);
+    for (const [label, hint] of [["额度暂停", pausedHint], ["派发进行中", inFlightHint]]) {
+      assert.ok(hint.includes(beijingOf(dueMs)), `${label}: 提示里必须是定时器的到点时刻`);
+    }
+  } finally {
+    await killTimer(child, h.root, paused.timer_id);
+  }
+
+  // 已续跑的提示不带时刻,同样不得出现 UTC ISO
+  const taken = harness({ used: 93, nowMs: realNow, resetMs: realNow + 2 * HOUR });
+  const takenPaused = await before(taken);
+  taken.state.resetMs = realNow + 4 * HOUR;
+  taken.state.used = 5;
+  assert.equal((await wake(taken, takenPaused.timer_id)).decision, "resume");
+  const resumedHint = quotaResumeHint(taken.root, { now: () => new Date(realNow) });
+  assert.match(resumedHint, /正在续跑，请勿手动续跑。/);
+  assertBeijingTimes("已续跑", resumedHint, 0);
+});
+
+test("quota resume (BUG-20): state wins over in_flight — a re-paused checkpoint still reads as timer-taken-over", async () => {
+  const realNow = Date.now();
+  // 派发进行中 → 到点唤醒时额度仍不足:on_wake 写回的 paused 沿用原 dispatch 块,
+  // in_flight 标记留着;但 state=paused、额度不足才是它当下的事实,分流时 paused 优先
+  const h = harness({ used: 40, nowMs: realNow, resetMs: realNow + 2 * HOUR });
+  const armed = await before(h);
+  const wakeAt = realNow + 2 * HOUR + 3 * MINUTE;
+  h.state.used = 93;
+  h.state.resetMs = realNow + 4 * HOUR;
+  h.state.nowMs = wakeAt;
+  const again = await wake(h, armed.timer_id);
+  assert.equal(again.decision, "pause");
+  const stored = readCheckpoint(h.root, "REQ-17");
+  assert.equal(stored.state, "paused");
+  assert.equal(stored.dispatch.in_flight, true, "on_wake 重新暂停时保留原 in_flight 标记");
+  assert.equal(stored.resumed_at, null);
+  // 窗口已换,重新暂停上的是新定时器:提示里点名的必须是断点当前的这一个
+  const child = liveTimer(h.root, stored.timer.id);
+  try {
+    const hint = quotaResumeHint(h.root, { now: () => new Date(wakeAt) });
+    assert.match(hint, new RegExp(`已由定时器接手（timer_id ${stored.timer.id}），将于 .+ 自动续跑，请勿手动续跑。`));
+    assert.doesNotMatch(hint, /派发进行中|请勿重复派发/);
+    assert.doesNotMatch(hint, /mode=on_wake|尚未续跑/);
+  } finally {
+    await killTimer(child, h.root, stored.timer.id);
+  }
 });
 
 test("quota resume: enabled=false silences both hooks — the same switch as the tool", async () => {
