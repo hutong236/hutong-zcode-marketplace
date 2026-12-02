@@ -73,9 +73,11 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
 
 1. Before every subagent dispatch after Gate A (Coder; the Tester+Reviewer round is
    one dispatch; the merged validator; Build Checker) call
-   hulane_quota_resume(mode="before_dispatch", id, step, session_model, timer). Pass
+   hulane_quota_resume(mode="before_dispatch", id, step, session_model). Pass
    your own session model as providerId/modelId (for example
-   account:bigmodel-individual-coding-plan/GLM-5.4). Relay the first result field
+   account:bigmodel-individual-coding-plan/GLM-5.4). The timer argument is
+   optional: pass the previously issued timer id only to correlate with its
+   wake-up. Relay the first result field
    (the key-read notice) to the user. On "pause" do not dispatch: tell the user when
    the quota resets and end the turn. On "proceed" with timer_action "arm", start
    timer_command as ONE background Bash task from the main session — never from a
@@ -84,9 +86,9 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
    this dispatch. When "degraded" is not null, dispatch as usual and tell the user
    the degrade reason; with timer_action "none" start no timer. On enabled=false tell
    the user once and continue the normal flow.
-2. When the dispatch returns, call hulane_quota_resume(mode="dispatch_done", id, timer).
-   Never cancel or kill the timer: a background task exit wakes the session, and a
-   wake-up before the quota reset fails by design.
+2. When the dispatch returns, call hulane_quota_resume(mode="dispatch_done", id) —
+   the timer argument is optional. Never cancel or kill the timer: a background
+   task exit wakes the session, and a wake-up before the quota reset fails by design.
 3. When a background task output starting with HULANE_QUOTA_TIMER arrives, call
    hulane_quota_resume(mode="on_wake", id, timer, session_model) without asking the user.
    "noop" or "stale": end the turn in one line. "pause": arm the returned command when
@@ -94,18 +96,17 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
    names a step, call before_dispatch for it and tell the agent its previous run was
    interrupted (inspect git status / git diff in the worktree first). "stop": report
    the human gate and stop.
-4. "locked" (from before_dispatch or on_wake): do not dispatch and do not resume.
-   Tell the user which timer has taken the item over and when its lease expires
-   (held_since / lease_until), then end the turn.
-5. Single-writer rule: when the wake-up arrives while this session is still waiting
+4. Single-writer rule: when the wake-up arrives while this session is still waiting
    for the subagent of that step (its completion notification has not arrived yet),
    do not redispatch — neither through the "redispatch" hint nor through the step
    dispatch that /hulane_resume would trigger. End the turn in one line and continue
    with dispatch_done when the completion notification arrives. Redispatch only when
    that dispatch is certainly no longer running (the session failed on quota, the App
    was restarted, or the completion notification never comes), and inspect git status
-   / git diff in the worktree first.
-6. Human gates are unchanged; /hulane_resume stays the manual fallback. When a hook
+   / git diff in the worktree first. The timer is a pure alarm: the next
+   before_dispatch in the same quota window needs no credential — a live timer in
+   that window is reused automatically.
+5. Human gates are unchanged; /hulane_resume stays the manual fallback. When a hook
    says an item is already handled by a timer or is being resumed, never resume it by
    hand with /hulane_resume; take over by hand only once the timer is gone.
 

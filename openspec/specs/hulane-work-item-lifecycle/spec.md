@@ -289,7 +289,7 @@ hulane SHALL 提供编排者专用的 MCP 工具 `hulane_quota_resume`：仅当�
 
 ### Requirement: 重启兜底与防撞车
 
-`UserPromptSubmit` 与 `SessionStart` 钩子 SHALL 只读扫描断点：发现「未续跑，且定时器进程已不在或已过 nextResetTime + 宽限」的额度暂停或派发进行中断点时，SHALL 注入自动续跑提示（工单号、子步骤、timer_id）；定时器仍在役或已被接手（锁租约有效）时，SHALL 改为提示「该单已由定时器接手 / 正在续跑，请勿手动续跑」；钩子 SHALL NOT 读密钥、SHALL NOT 调额度接口、SHALL NOT 联网，自身出错时 SHALL 静默放行、SHALL NOT 拦截用户输入；锁 SHALL 以「最近一次为本单上定时器的 timer_id + 租约」实现并记录在断点里，租约有效期内持有者以外的调用 SHALL 被拒绝并返回持有信息，同一 timer_id 重复调用 SHALL 幂等。
+`UserPromptSubmit` 与 `SessionStart` 钩子 SHALL 只读扫描断点并按三态提示：定时器进程存活且未到 nextResetTime + 宽限时 SHALL 提示「已由定时器接手，请勿手动续跑」；断点已续跑（resumed_at 有值）时 SHALL 提示「正在续跑」且 SHALL NOT 给出续跑指令；其余（定时器进程已不在或已过 nextResetTime + 宽限且未续跑）SHALL 注入含工单号、子步骤与 timer_id 的自动续跑提示。定时器 SHALL 为纯闹钟：上定时器与派发记账 SHALL NOT 因定时器或凭证缺失拒绝、延迟任何派发或记账——`before_dispatch` 在同一额度窗口已有存活定时器时 SHALL 返回 timer_action=reuse（无论调用方是否出示 timer 凭证），否则 arm；`dispatch_done` SHALL 在缺 timer 凭证时照常记账。on_wake 的 timer 匹配校验 SHALL 保留：出示的 timer 不是断点当前定时器时 SHALL 返回 stale 且断点不动。钩子 SHALL NOT 读密钥、SHALL NOT 调额度接口、SHALL NOT 联网，自身出错时 SHALL 静默放行、SHALL NOT 拦截用户输入。
 
 #### Scenario: 到期或定时器丢失时注入续跑
 - WHEN 用户进入会话或发送消息，存在 state=paused 的断点且（now ≥ nextResetTime + 2 分钟或定时器进程已不在）且未续跑
@@ -299,13 +299,21 @@ hulane SHALL 提供编排者专用的 MCP 工具 `hulane_quota_resume`：仅当�
 - WHEN 控制目录下没有额度暂停或派发进行中的断点
 - THEN 两个钩子都不读密钥、不调接口，UserPromptSubmit 不输出任何上下文
 
-#### Scenario: 定时器在役或已接手
-- WHEN 断点未到点且定时器进程存活，或断点已被某编排者接手且租约有效
+#### Scenario: 定时器在役或已续跑
+- WHEN 断点未到点且定时器进程存活，或断点已续跑（resumed_at 有值）
 - THEN 钩子只提示「已由定时器接手，将于某时刻自动续跑」或「正在续跑」，不给续跑指令
 
-#### Scenario: 防撞车
-- WHEN 租约有效期内，另一个编排者以不同的 timer_id 对同一工单调用 before_dispatch 或 on_wake
-- THEN 返回 decision=locked 与 held_since / lease_until，断点不被改写
+#### Scenario: 派发路径凭证无关
+- WHEN 同一额度窗口内已有存活定时器，编排者不带 timer 凭证再次调用 before_dispatch（重派下一轮 Tester/Reviewer）
+- THEN 返回 timer_action=reuse 与原 timer_id，绝不返回 locked，流水线照常派发
+
+#### Scenario: 记账不验凭证
+- WHEN 派发返回后调用 dispatch_done 且不带 timer 凭证
+- THEN 照常把断点记为 idle（in_flight=false、ended_at 有值），不报错、不拒绝
+
+#### Scenario: 异币唤醒按 stale
+- WHEN on_wake 出示的 timer 不是断点里的当前定时器
+- THEN 返回 stale，断点不动；被取代的旧定时器与当前定时器各自唤醒都得到确定答案
 
 #### Scenario: 钩子出错不拦人
 - WHEN 钩子读取断点时抛异常
@@ -313,7 +321,7 @@ hulane SHALL 提供编排者专用的 MCP 工具 `hulane_quota_resume`：仅当�
 
 ### Requirement: 接口降级与审计
 
-额度接口超时、报错或密钥缺失时，`hulane_quota_resume` SHALL NOT 抛错也 SHALL NOT 阻断流水线：返回 decision=proceed 并用 degraded 标明原因，nextResetTime 优先回退到当天 ZCode 日志里最近一条 1308 记录（`event=model.request.failed`，`context.statusMessage` 含「已达到 5 小时的使用上限」与重置时间），仍不可得时不上定时器；每次读密钥、查额度、上定时器、写断点、锁的获取与拒绝 SHALL 各记一条审计（append-only，不含密钥）。
+额度接口超时、报错或密钥缺失时，`hulane_quota_resume` SHALL NOT 抛错也 SHALL NOT 阻断流水线：返回 decision=proceed 并用 degraded 标明原因，nextResetTime 优先回退到当天 ZCode 日志里最近一条 1308 记录（`event=model.request.failed`，`context.statusMessage` 含「已达到 5 小时的使用上限」与重置时间），仍不可得时不上定时器；每次读密钥、查额度、上定时器、写断点 SHALL 各记一条审计（append-only，不含密钥）。
 
 #### Scenario: 接口超时或报错降级
 - WHEN 额度接口超时、非 200 或返回非法 JSON

@@ -2,10 +2,10 @@
 //
 // 只读写控制目录 resolveControlDir(root)/quota-resume/ 下的旁路文件:
 //   config.json           开关、阈值与宽限(缺省即内置默认值;enabled=false 时工具不启用、钩子不提示)
-//   checkpoints/<ID>.json 每张工单一个断点,锁也记在这里
+//   checkpoints/<ID>.json 每张工单一个断点(BUG-19 起定时器是纯闹钟,断点里不再有锁)
 //   timers/<timer_id>.pid 由定时器命令自己写,用于判断定时器进程是否存活
 //   audit.jsonl           append-only 审计
-// 断点、锁、审计都在状态机之外:不改 state.json、不改 schema。写入方式照
+// 断点、审计都在状态机之外:不改 state.json、不改 schema。写入方式照
 // authorization.mjs 的 atomicWrite(临时文件 + rename,权限 0o600)。
 //
 // 本模块不读密钥、不调额度接口、不联网——UserPromptSubmit 薄入口
@@ -26,8 +26,6 @@ export const CHECKPOINT_SCHEMA_VERSION = 1;
 export const CHECKPOINT_STATES = Object.freeze(["armed", "paused", "idle", "closed"]);
 // 缺省即这些值(先例:guard.mjs 读 guard-allowlist.json)
 export const DEFAULT_CONFIG = Object.freeze({ enabled: true, threshold_pct: 10, grace_minutes: 2 });
-// 锁租约 30 分钟:持有者每次调用续租
-export const LOCK_LEASE_MS = 30 * 60 * 1000;
 // 钩子一次最多提示的断点数,控制注入上下文的体积
 const MAX_HINTS = 10;
 
@@ -126,13 +124,10 @@ function normalizeCheckpoint(parsed, id) {
         armed_at: textOrNull(timer.armed_at),
       }
       : null,
-    lock: {
-      owner: textOrNull(lock.owner) || null,
-      acquired_at: textOrNull(lock.acquired_at),
-      lease_until: textOrNull(lock.lease_until),
-      resumed_at: textOrNull(lock.resumed_at),
-      session_hint: textOrNull(lock.session_hint),
-    },
+    // BUG-19 去锁后 resumed_at 与 session_hint 都在断点顶层;旧文件遗留的 lock 块
+    // 读出来直接丢弃(里面若已有 resumed_at 则迁移到顶层,保证「已续跑」提示不丢)
+    resumed_at: textOrNull(parsed.resumed_at) ?? textOrNull(lock.resumed_at),
+    session_hint: textOrNull(parsed.session_hint) ?? textOrNull(lock.session_hint),
     updated_at: textOrNull(parsed.updated_at),
   };
 }
@@ -213,22 +208,15 @@ export function appendAudit(root, entry) {
   }
 }
 
-// 对外锁视图:held_since 即锁的 acquired_at
-export function lockView(lock) {
-  if (!lock || !lock.owner) return null;
-  return { owner: lock.owner, held_since: lock.acquired_at, lease_until: lock.lease_until };
-}
-
 function formatTime(ms) {
   return new Date(ms).toISOString();
 }
 
 // 钩子共用的摘要函数:扫描在办断点并拼出一段提示,没有在办断点返回 null。
-// 四条分支按序判定:
+// 三条分支按序判定(BUG-19 去锁后的三态):
 //   ① 定时器进程存活且未到 next_reset_ms + 宽限 → 「已由定时器接手」,不给续跑指令
-//   ② 租约有效且已续跑(resumed_at 有值)      → 「正在续跑」,不给续跑指令
-//   ③ 已续跑过                                → 不再提示(只提示「未续跑」的断点)
-//   ④ 其余(定时器已不在,或已过重置时刻加宽限) → 注入自动续跑提示(工单号、子步骤、timer_id)
+//   ② 断点顶层 resumed_at 有值 → 「正在续跑」,不给续跑指令(含「已续跑过不再提示」)
+//   ③ 其余(定时器进程已不在,或已过重置时刻加宽限,且未续跑) → 注入自动续跑提示(工单号、子步骤、timer_id)
 // 开关与工具同源:config.json 的 enabled=false 时钩子也不输出任何提示。
 // 只读几个小 JSON、探测进程、拼文本:不读密钥、不调接口、不联网。
 export function quotaResumeHint(root, { now = () => new Date() } = {}) {
@@ -247,8 +235,6 @@ export function quotaResumeHint(root, { now = () => new Date() } = {}) {
     const step = checkpoint.dispatch.step ?? "unknown";
     const timerId = checkpoint.timer?.id ?? null;
     const dueMs = checkpoint.timer?.due_epoch_s != null ? checkpoint.timer.due_epoch_s * 1000 : null;
-    const leaseUntil = Date.parse(checkpoint.lock.lease_until ?? "");
-    const leaseValid = Boolean(checkpoint.lock.owner) && Number.isFinite(leaseUntil) && leaseUntil > nowMs;
 
     // ① 定时器仍在役:进程存活且未到 next_reset_ms + 宽限
     if (timerId && dueMs !== null && checkpoint.next_reset_ms !== null
@@ -256,14 +242,12 @@ export function quotaResumeHint(root, { now = () => new Date() } = {}) {
       hints.push(`[hulane 额度续跑] 工单 ${checkpoint.item}（子步骤 ${step}）已由定时器接手（timer_id ${timerId}），将于 ${formatTime(dueMs)} 自动续跑，请勿手动续跑。`);
       continue;
     }
-    // ② 已被接手:租约有效且已续跑
-    if (leaseValid && checkpoint.lock.resumed_at) {
+    // ② 已续跑(resumed_at 有值):正在续跑的断点不再注入续跑指令
+    if (checkpoint.resumed_at) {
       hints.push(`[hulane 额度续跑] 工单 ${checkpoint.item}（子步骤 ${step}）正在续跑，请勿手动续跑。`);
       continue;
     }
-    // ③ 已续跑过的断点不再提示
-    if (checkpoint.lock.resumed_at) continue;
-    // ④ 未续跑,且定时器已不在或已过重置时刻加宽限 → 注入自动续跑提示
+    // ③ 未续跑,且定时器已不在或已过重置时刻加宽限 → 注入自动续跑提示
     const timerArgument = timerId ? `timer=${timerId}, ` : "";
     const subject = checkpoint.dispatch.in_flight
       ? `工单 ${checkpoint.item}（子步骤 ${step}）的派发仍带着进行中标记而定时器已不在，可能已被打断`
