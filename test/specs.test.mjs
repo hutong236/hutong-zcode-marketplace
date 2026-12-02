@@ -170,7 +170,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
@@ -182,8 +182,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   // BUG-19 的 delta:lifecycle 一个 MODIFIED 组(重启兜底与防撞车 + 接口降级与
   // 审计——定时器去锁化为纯闹钟);
   // BUG-20 的 delta:lifecycle 一个 MODIFIED 组(重启兜底与防撞车——钩子提示按
-  // 断点状态分流,时刻改北京时间)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"] };
+  // 断点状态分流,时刻改北京时间);
+  // BUG-21 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——合并提交只检查
+  // 两侧父版本都没有的行)
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -371,5 +373,29 @@ test("dogfood specs in this repository pass their own validator", () => {
     "密钥缺失降级",
     "日志回退",
     "审计完整",
+  ]);
+  // BUG-21 的 delta:execution-discipline 一个 MODIFIED 组(提交内容卫生检查)
+  const bug21 = validateSpecFile(
+    `openspec/changes/archive/BUG-21/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "BUG-21", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(bug21.groups.flatMap((group) => group.requirements), [
+    "提交内容卫生检查",
+  ]);
+  // BUG-21 主规格合并落位:提交内容卫生检查七 scenario(原五个逐字保留,合并提交不误拦
+  // 既有行/合并冲突解决时新写入的违规行仍拦新增),需求仍 5 条
+  const discipline = validateSpecFile(
+    `${SPECS_DIR}/hulane-execution-discipline/${CAPABILITY_SPEC_FILE}`,
+    fs.readFileSync(path.join(specsRoot, "hulane-execution-discipline", CAPABILITY_SPEC_FILE), "utf8"),
+  );
+  const hygieneRequirement = discipline.requirements.find((requirement) => requirement.name === "提交内容卫生检查");
+  assert.deepEqual(hygieneRequirement.scenarios, [
+    "暂存密钥被拦",
+    "占位符豁免",
+    "debugger 与 console.log 被拦",
+    "--amend 豁免",
+    "非 checkable 扩展与空暂存放行",
+    "合并提交不误拦既有行",
+    "合并冲突解决时新写入的违规行仍拦",
   ]);
 });

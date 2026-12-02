@@ -64,7 +64,7 @@ hulane SHALL 在 PreToolUse(Edit|Write)上对 basename 命中保护清单(ESLint
 
 ### Requirement: 提交内容卫生检查
 
-hulane SHALL 在 Bash PreToolUse 遇 `git commit`(含 --amend 时本检查不生效)时读取暂存区(`git diff --cached --name-only --diff-filter=ACMR`、`git show :<path>`,仅 .js/.jsx/.ts/.tsx/.py/.go/.rs,文件数与扫描总量有界),检测密钥形状(sk-ant-/sk-/ghp_/AKIA 前缀 + api[_-]?key 赋值两形态,占位符豁免:process.env.N 整值、${...}、<...> 整值及显式占位词白名单)、debugger 语句、console.log。命中任一 SHALL deny;暂存区为空或无可检文件 SHALL 放行。commit message 校验与 linter 调用明确不在本检查内。
+hulane SHALL 在 Bash PreToolUse 遇 `git commit`(含 --amend 时本检查不生效)时读取暂存区(`git diff --cached --name-only --diff-filter=ACMR`、`git show :<path>`,仅 .js/.jsx/.ts/.tsx/.py/.go/.rs,文件数与扫描总量有界),检测密钥形状(sk-ant-/sk-/ghp_/AKIA 前缀 + api[_-]?key 赋值两形态,占位符豁免:process.env.N 整值、${...}、<...> 整值及显式占位词白名单)、debugger 语句、console.log。命中任一 SHALL deny;暂存区为空或无可检文件 SHALL 放行。合并进行中(存在 MERGE_HEAD)时,只有暂存内容里 HEAD 与 MERGE_HEAD 两侧对应文件都不存在的行 SHALL 视为本次提交写入的行并参与检测——任一侧已有的行 SHALL NOT 触发拦截;MERGE_HEAD 判定不可得时 SHALL 按非合并提交处理。commit message 校验与 linter 调用明确不在本检查内。
 
 #### Scenario: 暂存密钥被拦
 - WHEN 暂存 .ts 含 `sk-ant-xxxx...`(20+ 位)或 AKIA 形状或 `api_key = "real9secret"`
@@ -85,6 +85,14 @@ hulane SHALL 在 Bash PreToolUse 遇 `git commit`(含 --amend 时本检查不生
 #### Scenario: 非 checkable 扩展与空暂存放行
 - WHEN 暂存仅 .md 或空
 - THEN allow
+
+#### Scenario: 合并提交不误拦既有行
+- WHEN 合并进行中(MERGE_HEAD 存在),暂存 .ts 含来自 MERGE_HEAD 一侧的既有非注释 console.log(如合并 main 时带入的 main 自带调试输出)
+- THEN allow
+
+#### Scenario: 合并冲突解决时新写入的违规行仍拦
+- WHEN 合并进行中,冲突解决时新写入 HEAD 与 MERGE_HEAD 两侧都不存在的 console.log / debugger / 密钥形状行
+- THEN deny,reason 指明文件与暂存区行号
 
 ### Requirement: 全局生效、逃生口与 fail-closed
 

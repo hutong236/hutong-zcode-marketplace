@@ -466,9 +466,38 @@ function findLineIssues(filePath, line, lineNum) {
   return issues;
 }
 
+// 合并进行中判定:MERGE_HEAD 解析得出提交号即视为合并提交;命令失败或不存在(非
+// 合并、非 git 目录、MERGE_HEAD 内容不可解析)一律返回 null,调用方按非合并提交走
+// 整文件扫描——判定不可得时既不抛错也不放水
+function mergeHeadOf(cwd) {
+  const probed = spawnSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const mergeHead = probed.status === 0 ? probed.stdout.trim() : "";
+  return mergeHead.length > 0 ? mergeHead : null;
+}
+
+// 某一父提交里该文件的行集合:按 \n 切分、原样比较、不 trim,暂存内容用同样的方式切分
+// 后逐行查这个集合。父版本不截断(暂存内容截到 256KB),截断点之前的行都能对上。
+// 取不到(该侧没有这个路径、命令失败、内容超出 spawnSync 缓冲)返回空集:空集只说明
+// 这一侧不豁免任何行,另一侧取到的行照样豁免
+function committedLines(cwd, revision, file) {
+  const shown = spawnSync("git", ["show", `${revision}:${file}`], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  return new Set(shown.status === 0 ? shown.stdout.split("\n") : []);
+}
+
 // 暂存区内容扫描。command 提供时先做触发判定:非 `git commit` 或含 --amend
 // 返回 null(检查不适用);git 命令失败(如非 git 目录)也返回 null(无法
 // 执行,放行);空数组=触发且干净;命中返回违规数组(前 5 条)。
+// 合并进行中(MERGE_HEAD 可解析)时只看两侧父提交(HEAD / MERGE_HEAD)里都没有
+// 的行:合并 main 时被带入的既有 console.log 等不算本次提交写入,不再误拦;
+// 非合并提交仍是整文件扫描。
 export function scanStagedContent(cwd, command) {
   if (command !== undefined) {
     const text = String(command ?? "");
@@ -484,6 +513,8 @@ export function scanStagedContent(cwd, command) {
     .filter((file) => file.length > 0 && CHECKABLE_EXTENSIONS.some((extension) => file.endsWith(extension)))
     .slice(0, MAX_STAGED_FILES);
   const violations = [];
+  // 合并进行中才取父版本行集合(非合并保持整文件扫描);没有可检文件时不必多起进程
+  const mergeHead = files.length > 0 ? mergeHeadOf(cwd) : null;
   for (const file of files) {
     if (violations.length >= MAX_REPORTED_VIOLATIONS) break;
     // 读暂存区内容(git show :path),不是工作区
@@ -497,8 +528,20 @@ export function scanStagedContent(cwd, command) {
     const content = shown.stdout.length > MAX_FILE_CONTENT_BYTES
       ? shown.stdout.slice(0, MAX_FILE_CONTENT_BYTES)
       : shown.stdout;
+    // 合并进行中:取两侧父提交里该文件的行集合,凡出现在任一侧的行视为既有行跳过,
+    // 两侧都没有的行(冲突解决时新写入)才交给 findLineIssues;行号仍取暂存区行号。
+    // 用「行是否出现在父版本里」判定归属而不用 git diff --cached 的 + 行:合并提交
+    // 相对 HEAD 的 diff 会把另一侧的全部行都算成新增,起不到区分作用。
+    // 没有候选违规行的文件直接跳过:它本来无从报告,不必取父版本。每文件两次
+    // git show 在 200 文件上限时约 3 秒,贴近 hooks.json 里 PreToolUse 钩子的
+    // timeoutMs=5000;跳过后干净的大合并成本与修复前相同(约 1 秒)
+    if (mergeHead !== null
+      && !content.split("\n").some((line) => findLineIssues(file, line, 0).length > 0)) continue;
+    const known = mergeHead === null ? null
+      : new Set([...committedLines(cwd, "HEAD", file), ...committedLines(cwd, mergeHead, file)]);
     for (const [index, line] of content.split("\n").entries()) {
       if (violations.length >= MAX_REPORTED_VIOLATIONS) break;
+      if (known !== null && known.has(line)) continue;
       violations.push(...findLineIssues(file, line, index + 1).slice(0, MAX_REPORTED_VIOLATIONS - violations.length));
     }
   }

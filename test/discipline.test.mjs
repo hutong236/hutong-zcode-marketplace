@@ -1,6 +1,6 @@
 // REQ-9 执行纪律守卫测试。含 --no-verify/密钥形状的字符串只出现在本文件
 // 与 spawnSync 的 stdin 输入里,不进入任何 Bash 工具直接执行的命令行。
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -442,4 +442,417 @@ test("clean staged content commits without discipline interference", () => {
   const verdict = evaluateDisciplineBash({ cwd: root, command: 'git commit -m "feat: clean"' });
   assert.equal(verdict.allowed, true);
   assert.equal(verdict.reason, "No discipline violation");
+});
+
+// ── BUG-21:合并提交只检查两侧父版本都没有的行 ────────────────────────────────
+//
+// 用例名前缀对应 Issue #30 的验收标准:AC1 合并进行时任一侧既有行不拦、AC2 冲突解决时
+// 新写入的违规行仍拦、AC3 非合并提交行为不变、AC4 MERGE_HEAD 判定不可得时按非合并
+// 处理(AC5 规格同步由 test/specs.test.mjs 记账);钉实现取舍的用例用 impl 前缀。
+//
+// 全部在临时 git 仓库里做真实合并,同时走 scanStagedContent(库层)与
+// evaluateDisciplineBash(Bash 编排层)两个入口。三个事实决定了用例写法:
+//   · 非交互(spawnSync 无 TTY)下干净的 git merge 会立即自动提交,MERGE_HEAD 随之
+//     消失;要停在 REQ-3 事故现场那种「已暂存、未提交」的合并进行中状态必须加
+//     --no-commit。
+//   · 两侧改动落在相邻行会被 git 判为冲突,所以无冲突用例里两侧改的不是同一行、
+//     中间隔着未改动的行。
+//   · 临时仓初始分支名受 init.defaultBranch 影响(main 或 master),用例里的「main
+//     一侧」都指它,下面统称 trunk。
+//
+// 本段自建的临时仓在文件跑完后统一删除:既有用例不清理属既有问题,本单不动;新用例
+// 不再往系统临时目录追加残留。
+
+const MERGE_HEAD_PROBE = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+const BASE_APP = [
+  'export const label = "base";',
+  'export const note = "keep";',
+  "export const version = 1;",
+  "export const done = true;",
+].join("\n") + "\n";
+const FEATURE_APP = BASE_APP.replace('"base"', '"feature"');
+// main 一侧自带的调试输出:函数体内、带缩进——REQ-3 被拦的就是这种行(测试文件里的
+// 一条 console.log),顶格写法盖不住「父版本行集合被 trim」这类回归
+const MAIN_TRACE = [
+  "export function trace() {",
+  '  console.log("wb010");',
+  "}",
+].join("\n") + "\n";
+const MAIN_APP = BASE_APP + MAIN_TRACE;
+
+function gitIn(root, args) {
+  return spawnSync("git", args, { cwd: root, encoding: "utf8" });
+}
+
+// 本段自建的临时仓,文件跑完后由下面的 after 钩子统一删除
+const mergeRepositories = [];
+after(() => {
+  for (const root of mergeRepositories) fs.rmSync(root, { recursive: true, force: true });
+});
+
+// 合并用例的临时仓:在 plainRepository 之上关掉两项全局配置可能带来的干扰——提交签名
+// (commit.gpgsign=true 的机器上非交互提交会卡在签名提示上)与换行符转换(CRLF 用例
+// 要求暂存区与父版本都是原始 blob)
+function mergeRepository() {
+  const root = plainRepository();
+  mergeRepositories.push(root);
+  for (const [key, value] of [["commit.gpgsign", "false"], ["core.autocrlf", "false"]]) {
+    execFileSync("git", ["config", key, value], { cwd: root });
+  }
+  return root;
+}
+
+function commitStaged(root, message) {
+  execFileSync("git", ["commit", "-q", "-m", message], { cwd: root });
+}
+
+function checkout(root, branch) {
+  execFileSync("git", ["checkout", "-q", branch], { cwd: root });
+}
+
+// 分叉骨架:trunk 提交 base(缺省 BASE_APP)→ feature 分支执行 onFeature → 切回 trunk
+// 执行 onMain → 切回 feature 合并 trunk(mergeArgs 缺省 --no-commit,停在合并进行中)。
+// onFeature / onMain 各自负责暂存并提交。返回的 merged 是 git merge 的结果,由用例
+// 断言是干净合并(状态码 0)还是冲突停住(状态码 1)。
+function divergeAndMerge({ onFeature, onMain, mergeArgs = ["--no-commit", "--no-edit"], base = BASE_APP }) {
+  const root = mergeRepository();
+  const trunk = gitIn(root, ["symbolic-ref", "--short", "HEAD"]).stdout.trim();
+  stage(root, "src/app.ts", base);
+  commitStaged(root, "base");
+  execFileSync("git", ["checkout", "-q", "-b", "feature"], { cwd: root });
+  onFeature(root);
+  checkout(root, trunk);
+  onMain(root);
+  checkout(root, "feature");
+  const merged = gitIn(root, ["merge", ...mergeArgs, trunk]);
+  return { root, trunk, merged };
+}
+
+// REQ-3 现场:feature 改 app.ts 第 1 行,main 在文件末尾追加 MAIN_TRACE,feature 上合并
+// trunk 并停在合并进行中(--no-commit)
+function req3Merge() {
+  const result = divergeAndMerge({
+    onFeature(root) {
+      stage(root, "src/app.ts", FEATURE_APP);
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/app.ts", MAIN_APP);
+      commitStaged(root, "main side");
+    },
+  });
+  assert.equal(result.merged.status, 0, result.merged.stderr);
+  assert.equal(gitIn(result.root, MERGE_HEAD_PROBE).status, 0);
+  return result;
+}
+
+// HEAD 一侧现场:feature(合并后的 HEAD 一侧)把第 1 行换成非注释 console.log 并已落库,
+// main 改第 4 行 → 该文件因 main 的改动进入暂存区。那行 console.log 只在 HEAD 一侧有,
+// 靠「合并进行中」的判定才被豁免
+function headSideMerge() {
+  const result = divergeAndMerge({
+    onFeature(root) {
+      stage(root, "src/app.ts", BASE_APP.replace('export const label = "base";', 'console.log("feature debug");'));
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/app.ts", BASE_APP.replace("done = true", 'done = "main"'));
+      commitStaged(root, "main side");
+    },
+  });
+  assert.equal(result.merged.status, 0, result.merged.stderr);
+  assert.equal(gitIn(result.root, MERGE_HEAD_PROBE).status, 0);
+  return result;
+}
+
+// 用 git 自带的 trace2 事件日志(GIT_TRACE2_EVENT,git ≥ 2.22)记下 fn 期间每次 git 调用的
+// 参数,用来核对父版本查询有没有发生——不改 PATH、不加垫片
+function gitCallsDuring(fn) {
+  const trace = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-trace-")), "git.jsonl");
+  const original = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = trace;
+  try {
+    fn();
+    return fs.readFileSync(trace, "utf8").split("\n").flatMap((line) => {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return [];
+      }
+      return event.event === "start" ? [event.argv.slice(1)] : [];
+    });
+  } finally {
+    if (original === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = original;
+    fs.rmSync(path.dirname(trace), { recursive: true, force: true });
+  }
+}
+// 父版本查询:HEAD 一侧按 "HEAD:<path>" 取;MERGE_HEAD 一侧按解析出的提交号取
+// ("<40 位十六进制>:<path>")
+const isParentLookup = (args) => args[0] === "show" && /^(HEAD|MERGE_HEAD|[0-9a-f]{40}):/.test(args[1] ?? "");
+
+// 冲突骨架:两侧改 app.ts 第 4 行 → 冲突停住;main 一侧另自带一行既有
+// console.log,供冲突解决用例区分「既有行」与「新写入的行」
+function conflictedMerge() {
+  const result = divergeAndMerge({
+    onFeature(root) {
+      stage(root, "src/app.ts", BASE_APP.replace("done = true", 'done = "feature"'));
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/app.ts", BASE_APP.replace("done = true", 'done = "main"') + 'console.log("main debug");\n');
+      commitStaged(root, "main side");
+    },
+    mergeArgs: ["--no-edit"],
+  });
+  assert.equal(result.merged.status, 1, "两侧改同一行必须冲突停住");
+  assert.equal(gitIn(result.root, MERGE_HEAD_PROBE).status, 0, "冲突停住时 MERGE_HEAD 已存在");
+  return result;
+}
+
+test("BUG-21 AC1: a merge commit no longer flags a console.log brought in by main (REQ-3 repro)", () => {
+  // REQ-3 复现:feature 改 app.ts 一处;main 在另一处加一段带缩进的 console.log(MAIN_TRACE)
+  const root = mergeRepository();
+  const trunk = gitIn(root, ["symbolic-ref", "--short", "HEAD"]).stdout.trim();
+  stage(root, "src/app.ts", BASE_APP);
+  commitStaged(root, "base");
+  execFileSync("git", ["checkout", "-q", "-b", "feature"], { cwd: root });
+  stage(root, "src/app.ts", FEATURE_APP);
+  commitStaged(root, "feature side");
+
+  // 合并前对照:feature 上普通暂存一个含非注释 console.log 的改动,此时没有
+  // MERGE_HEAD,仍是整文件扫描——修复只作用于合并进行中
+  stage(root, "src/app.ts", FEATURE_APP + 'console.log("local");\n');
+  const beforeMerge = scanStagedContent(root, 'git commit -m "local"');
+  assert.deepEqual(beforeMerge.map((entry) => entry.reason), ["src/app.ts:5 console.log 调试输出"]);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "local"' }).allowed, false);
+  // 撤回该改动,feature 与 HEAD 重新一致,合并才能干净
+  stage(root, "src/app.ts", FEATURE_APP);
+
+  // main 一侧:另一处追加 MAIN_TRACE(REQ-3 里 main 自带的调试输出)
+  checkout(root, trunk);
+  stage(root, "src/app.ts", MAIN_APP);
+  commitStaged(root, "main side");
+  checkout(root, "feature");
+  const merged = gitIn(root, ["merge", "--no-commit", "--no-edit", trunk]);
+  assert.equal(merged.status, 0, merged.stderr);
+  // 现场核对:MERGE_HEAD 存在,暂存区就是自动合并结果(含 main 带来的那段调试输出)
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 0);
+  assert.equal(gitIn(root, ["show", ":src/app.ts"]).stdout, FEATURE_APP + MAIN_TRACE);
+  assert.equal(gitIn(root, ["show", ":src/app.ts"]).stdout.split("\n")[5], '  console.log("wb010");');
+
+  assert.deepEqual(scanStagedContent(root, 'git commit -m "merge main"'), []);
+  const verdict = evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' });
+  assert.equal(verdict.allowed, true);
+  assert.equal(verdict.reason, "No discipline violation");
+});
+
+test("BUG-21 AC1: a file added by main with its own console.log passes the merge commit", () => {
+  const { root, merged } = divergeAndMerge({
+    onFeature(root) {
+      stage(root, "src/feature.ts", "export const feature = true;\n");
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/added.ts", 'console.log("added on main");\n');
+      commitStaged(root, "main side");
+    },
+  });
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 0);
+  // HEAD 一侧取不到该路径(当空集),那行只在 MERGE_HEAD 一侧有 → 仍算既有行
+  assert.equal(gitIn(root, ["show", "HEAD:src/added.ts"]).status, 128);
+  assert.equal(gitIn(root, ["show", ":src/added.ts"]).stdout, 'console.log("added on main");\n');
+  assert.deepEqual(scanStagedContent(root, "git commit"), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, true);
+});
+
+test("BUG-21 AC1: a console.log line HEAD already has is not flagged when the merge touches the file", () => {
+  const { root } = headSideMerge();
+  // 现场核对:暂存区 = HEAD 一侧的 console.log 行 + main 改动的第 4 行
+  assert.equal(
+    gitIn(root, ["show", ":src/app.ts"]).stdout,
+    'console.log("feature debug");\nexport const note = "keep";\nexport const version = 1;\nexport const done = "main";\n',
+  );
+  assert.deepEqual(scanStagedContent(root, "git commit"), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, true);
+});
+
+test("BUG-21 AC1: CRLF blobs are compared raw, a line carried in by main is exempt and a new CRLF line is denied", () => {
+  // 父版本与暂存区都是带 \r\n 的原始 blob:两侧都按 \n 切分、原样比较,既有行带着 \r 也
+  // 对得上。暂存一侧若改成按 /\r?\n/ 切分(行尾的 \r 被吃掉),既有行就对不上而被误拦——
+  // 这条用例专门钉这个。新写入的违规行(同样以 \r\n 结尾)照拦
+  const crlf = (text) => text.replaceAll("\n", "\r\n");
+  const mergedApp = FEATURE_APP + MAIN_TRACE;
+  const { root, merged } = divergeAndMerge({
+    base: crlf(BASE_APP),
+    onFeature(root) {
+      stage(root, "src/app.ts", crlf(FEATURE_APP));
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/app.ts", crlf(MAIN_APP));
+      commitStaged(root, "main side");
+    },
+  });
+  assert.equal(merged.status, 0, merged.stderr);
+  // 现场核对:暂存区是原始 CRLF blob(行尾的 \r 还在)
+  assert.equal(gitIn(root, ["show", ":src/app.ts"]).stdout, crlf(mergedApp));
+  assert.deepEqual(scanStagedContent(root, 'git commit -m "merge main"'), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, true);
+  // 合并后新写入一行以 \r\n 结尾的 debugger(两侧都没有):照拦,行号取暂存区行号
+  stage(root, "src/app.ts", crlf(mergedApp) + "debugger;\r\n");
+  const expected = [`src/app.ts:${mergedApp.split("\n").length} debugger 语句`];
+  const violations = scanStagedContent(root, 'git commit -m "merge main"');
+  assert.deepEqual(violations.map((entry) => entry.reason), expected);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, false);
+});
+
+test("BUG-21 AC2: lines written while resolving a conflict are denied with staged line numbers", () => {
+  const { root } = conflictedMerge();
+  // 冲突解决:第 4 行取两侧都没有的值;新写入一行 console.log 与一行 debugger;再把
+  // main 那行既有 console.log 改了缩进抄一份(原样比较、不 trim:缩进不同就是两侧都
+  // 没有的行);main 带来的原行保留,不该被报
+  const resolved = [
+    'export const label = "base";',
+    'export const note = "keep";',
+    "export const version = 1;",
+    'export const done = "resolved";',
+    'console.log("debug");',
+    "debugger;",
+    '  console.log("main debug");',
+    'console.log("main debug");',
+  ].join("\n") + "\n";
+  stage(root, "src/app.ts", resolved); // git add 即把该路径标记为已解决
+  assert.equal(gitIn(root, ["show", ":src/app.ts"]).stdout, resolved);
+  // 行号取这些行在暂存区里的实际位置
+  const expected = [
+    `src/app.ts:${resolved.split("\n").indexOf('console.log("debug");') + 1} console.log 调试输出`,
+    `src/app.ts:${resolved.split("\n").indexOf("debugger;") + 1} debugger 语句`,
+    `src/app.ts:${resolved.split("\n").indexOf('  console.log("main debug");') + 1} console.log 调试输出`,
+  ];
+  const violations = scanStagedContent(root, 'git commit -m "merge main"');
+  assert.deepEqual(violations.map((entry) => entry.reason), expected);
+  const verdict = evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' });
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, expected.join(";"));
+});
+
+test("BUG-21 AC2: a debugger line appended to a file brought in by main is denied (no console.log in the file)", () => {
+  // main 新增 added.ts(干净内容):合并后该文件只在 MERGE_HEAD 一侧有,HEAD 一侧取不到
+  // → 当空集;空集不豁免任何行,新写入的违规行照报。文件里没有 console.log:钉住惰性
+  // 预判认的是 findLineIssues 的全部违规类型——只认 console.log 的写法会把这类文件整个放过
+  const { root, merged } = divergeAndMerge({
+    onFeature(root) {
+      stage(root, "src/feature.ts", "export const feature = true;\n");
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/added.ts", 'export const added = "on main";\n');
+      commitStaged(root, "main side");
+    },
+  });
+  assert.equal(merged.status, 0, merged.stderr);
+  // 合并后暂存区里有人给该文件追加一行 debugger(两侧都没有)
+  stage(root, "src/added.ts", 'export const added = "on main";\ndebugger;\n');
+  const violations = scanStagedContent(root, 'git commit -m "merge main"');
+  assert.deepEqual(violations.map((entry) => entry.reason), ["src/added.ts:2 debugger 语句"]);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, false);
+});
+
+test("BUG-21 AC2: a secret line written while resolving a conflict is denied (no console.log in the file)", () => {
+  // 解决内容里没有 console.log,只有一行密钥形状:与上一条同理,钉住预判对密钥形状同样认
+  const { root } = conflictedMerge();
+  const resolved = [
+    'export const label = "base";',
+    'export const note = "keep";',
+    "export const version = 1;",
+    'export const done = "resolved";',
+    'const anthropicKey = "sk-ant-ABCDEFGHIJKLMNOPQRSTUVWXYZ12";',
+  ].join("\n") + "\n";
+  stage(root, "src/app.ts", resolved);
+  const violations = scanStagedContent(root, 'git commit -m "merge main"');
+  assert.deepEqual(violations.map((entry) => entry.reason), ["src/app.ts:5 疑似硬编码密钥(Anthropic API key)"]);
+  const verdict = evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' });
+  assert.equal(verdict.allowed, false);
+  assert.match(verdict.reason, /src\/app\.ts:5 疑似硬编码密钥/);
+});
+
+test("BUG-21 AC3: non-merge commit touching a file with a legacy console.log is still denied", () => {
+  const root = mergeRepository();
+  // 历史上就含非注释 console.log 的文件
+  stage(root, "src/legacy.ts", 'console.log("legacy");\nexport const value = 1;\n');
+  commitStaged(root, "legacy");
+  // 普通提交只改第 2 行,那行 console.log 原样未动:没有 MERGE_HEAD,仍整文件扫描
+  stage(root, "src/legacy.ts", 'console.log("legacy");\nexport const value = 2;\n');
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 1);
+  const violations = scanStagedContent(root, 'git commit -m "bump"');
+  assert.deepEqual(violations.map((entry) => entry.reason), ["src/legacy.ts:1 console.log 调试输出"]);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "bump"' }).allowed, false);
+});
+
+test("BUG-21 AC4: an unparseable MERGE_HEAD falls back to the whole-file scan", () => {
+  const { root } = req3Merge();
+  // 对照:判定正常(解析得出 MERGE_HEAD)时这一现场放行
+  assert.deepEqual(scanStagedContent(root, 'git commit -m "merge main"'), []);
+  // 判定命令失败:MERGE_HEAD 内容不是合法对象名,rev-parse 退出码非 0(diff / show
+  // 照常可用)。此时不得当作合并放宽——退回整文件扫描,main 带来的那行照报
+  fs.writeFileSync(path.join(root, ".git", "MERGE_HEAD"), "not-a-commit\n");
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 1);
+  const violations = scanStagedContent(root, 'git commit -m "merge main"');
+  assert.deepEqual(violations.map((entry) => entry.reason), ["src/app.ts:6 console.log 调试输出"]);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, false);
+});
+
+test("BUG-21 AC4: an unparseable MERGE_HEAD grants no exemption, even for a line HEAD already has", () => {
+  // 上一条里被拦的行只在 MERGE_HEAD 一侧,「判定失败也当合并(拿 HEAD 兜底)」的写法仍能
+  // 通过。这里换成 HEAD 一侧既有的 console.log:判定正常时靠合并判定豁免(对照);
+  // MERGE_HEAD 不可解析后没有合并判定,不得退而拿 HEAD 一侧当依据,HEAD 自己就有的
+  // 那行照报
+  const { root } = headSideMerge();
+  assert.deepEqual(scanStagedContent(root, "git commit"), []);
+  fs.writeFileSync(path.join(root, ".git", "MERGE_HEAD"), "not-a-commit\n");
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 1);
+  const violations = scanStagedContent(root, 'git commit -m "merge main"');
+  assert.deepEqual(violations.map((entry) => entry.reason), ["src/app.ts:1 console.log 调试输出"]);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, false);
+});
+
+test("BUG-21 impl: no parent lookup when a file has no candidate lines", () => {
+  // 大合并里干净文件占多数:它们本来无从报告,取父版本只是白费进程(每文件两次 git show,
+  // 200 个文件上限时约 3 秒,贴近 hooks.json 里 PreToolUse 钩子的 timeoutMs=5000)
+  const { root, merged } = divergeAndMerge({
+    onFeature(root) {
+      stage(root, "src/app.ts", FEATURE_APP);
+      commitStaged(root, "feature side");
+    },
+    onMain(root) {
+      stage(root, "src/app.ts", BASE_APP.replace("done = true", 'done = "main"'));
+      commitStaged(root, "main side");
+    },
+  });
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 0);
+  let violations;
+  const calls = gitCallsDuring(() => { violations = scanStagedContent(root, "git commit"); });
+  assert.deepEqual(violations, []);
+  // 暂存内容照常读取(放行是因为干净,不是因为没扫),父版本查询一次都没发生
+  assert.ok(calls.some((args) => args[0] === "show" && args[1] === ":src/app.ts"));
+  assert.deepEqual(calls.filter(isParentLookup), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "merge main"' }).allowed, true);
+});
+
+test("BUG-21 impl: both parents are looked up once a file has a candidate line", () => {
+  // 上一条用例的对照:同一个 trace2 机制下,REQ-3 现场(有候选行)确实各取一次 HEAD 与
+  // MERGE_HEAD(MERGE_HEAD 一侧按解析出的提交号取)
+  const { root } = req3Merge();
+  const mergeHead = gitIn(root, MERGE_HEAD_PROBE).stdout.trim();
+  let violations;
+  const calls = gitCallsDuring(() => { violations = scanStagedContent(root, "git commit"); });
+  assert.deepEqual(violations, []);
+  assert.deepEqual(calls.filter(isParentLookup), [
+    ["show", "HEAD:src/app.ts"],
+    ["show", `${mergeHead}:src/app.ts`],
+  ]);
 });
