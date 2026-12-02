@@ -38,6 +38,7 @@ import {
   appendAudit,
   auditPath,
   checkpointPath,
+  formatBeijing,
   isLiveCheckpoint,
   isTimerAlive,
   quotaResumeDir,
@@ -234,14 +235,6 @@ export function findLogQuotaReset({ logDir, now }) {
 }
 
 // ── 定时器命令(§4.4)────────────────────────────────────────────────────────
-
-// 重置时刻按北京时间展示,与 1308 文案同一口径
-function formatBeijing(ms) {
-  const shifted = new Date(ms + 8 * 60 * 60 * 1000);
-  const pad = (value) => String(value).padStart(2, "0");
-  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} `
-    + `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())} +08:00`;
-}
 
 function shellSafeModel(sessionModel) {
   return typeof sessionModel === "string" && SHELL_SAFE_TOKEN.test(sessionModel) ? sessionModel : "当前会话模型";

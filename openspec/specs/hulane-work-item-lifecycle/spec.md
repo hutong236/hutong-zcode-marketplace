@@ -289,7 +289,7 @@ hulane SHALL 提供编排者专用的 MCP 工具 `hulane_quota_resume`：仅当�
 
 ### Requirement: 重启兜底与防撞车
 
-`UserPromptSubmit` 与 `SessionStart` 钩子 SHALL 只读扫描断点并按三态提示：定时器进程存活且未到 nextResetTime + 宽限时 SHALL 提示「已由定时器接手，请勿手动续跑」；断点已续跑（resumed_at 有值）时 SHALL 提示「正在续跑」且 SHALL NOT 给出续跑指令；其余（定时器进程已不在或已过 nextResetTime + 宽限且未续跑）SHALL 注入含工单号、子步骤与 timer_id 的自动续跑提示。定时器 SHALL 为纯闹钟：上定时器与派发记账 SHALL NOT 因定时器或凭证缺失拒绝、延迟任何派发或记账——`before_dispatch` 在同一额度窗口已有存活定时器时 SHALL 返回 timer_action=reuse（无论调用方是否出示 timer 凭证），否则 arm；`dispatch_done` SHALL 在缺 timer 凭证时照常记账。on_wake 的 timer 匹配校验 SHALL 保留：出示的 timer 不是断点当前定时器时 SHALL 返回 stale 且断点不动。钩子 SHALL NOT 读密钥、SHALL NOT 调额度接口、SHALL NOT 联网，自身出错时 SHALL 静默放行、SHALL NOT 拦截用户输入。
+`UserPromptSubmit` 与 `SessionStart` 钩子 SHALL 只读扫描断点并按断点状态提示：定时器进程存活且未到 nextResetTime + 宽限时，state=paused 的断点 SHALL 提示「已由定时器接手，请勿手动续跑」并给出到点时刻，state=armed（派发进行中，in_flight=true）的断点 SHALL 提示「派发进行中，定时器只是到点闹钟，不接管也不打断当前流程，请勿重复派发」且 SHALL NOT 声称已由定时器接手；断点已续跑（resumed_at 有值）时 SHALL 提示「正在续跑」；其余（定时器进程已不在或已过 nextResetTime + 宽限且未续跑）SHALL 注入含工单号、子步骤与 timer_id 的自动续跑提示。前三种提示 SHALL NOT 给出续跑指令，其中出现的时刻 SHALL 以北京时间（`YYYY-MM-DD HH:mm:ss +08:00`）展示、SHALL NOT 以 UTC ISO 形式输出。定时器 SHALL 为纯闹钟：上定时器与派发记账 SHALL NOT 因定时器或凭证缺失拒绝、延迟任何派发或记账——`before_dispatch` 在同一额度窗口已有存活定时器时 SHALL 返回 timer_action=reuse（无论调用方是否出示 timer 凭证），否则 arm；`dispatch_done` SHALL 在缺 timer 凭证时照常记账。on_wake 的 timer 匹配校验 SHALL 保留：出示的 timer 不是断点当前定时器时 SHALL 返回 stale 且断点不动。钩子 SHALL NOT 读密钥、SHALL NOT 调额度接口、SHALL NOT 联网，自身出错时 SHALL 静默放行、SHALL NOT 拦截用户输入。
 
 #### Scenario: 到期或定时器丢失时注入续跑
 - WHEN 用户进入会话或发送消息，存在 state=paused 的断点且（now ≥ nextResetTime + 2 分钟或定时器进程已不在）且未续跑
@@ -299,9 +299,17 @@ hulane SHALL 提供编排者专用的 MCP 工具 `hulane_quota_resume`：仅当�
 - WHEN 控制目录下没有额度暂停或派发进行中的断点
 - THEN 两个钩子都不读密钥、不调接口，UserPromptSubmit 不输出任何上下文
 
-#### Scenario: 定时器在役或已续跑
-- WHEN 断点未到点且定时器进程存活，或断点已续跑（resumed_at 有值）
-- THEN 钩子只提示「已由定时器接手，将于某时刻自动续跑」或「正在续跑」，不给续跑指令
+#### Scenario: 额度暂停且定时器在役
+- WHEN state=paused 的断点未到点（now < nextResetTime + 2 分钟）且定时器进程存活
+- THEN 钩子只提示「已由定时器接手（timer_id），将于某时刻自动续跑，请勿手动续跑」，时刻为北京时间，不给续跑指令
+
+#### Scenario: 派发进行中且定时器在役
+- WHEN state=armed（in_flight=true）的断点未到点且定时器进程存活
+- THEN 钩子只提示「派发进行中，定时器只是到点闹钟，不接管也不打断当前流程，请勿重复派发」，不含「已由定时器接手」，不给续跑指令
+
+#### Scenario: 已续跑
+- WHEN 断点已续跑（resumed_at 有值）
+- THEN 钩子只提示「正在续跑，请勿手动续跑」，不给续跑指令
 
 #### Scenario: 派发路径凭证无关
 - WHEN 同一额度窗口内已有存活定时器，编排者不带 timer 凭证再次调用 before_dispatch（重派下一轮 Tester/Reviewer）

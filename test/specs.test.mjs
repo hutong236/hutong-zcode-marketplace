@@ -170,7 +170,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
@@ -180,8 +180,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   // REQ-17 的 delta:lifecycle 一个 ADDED 组(GLM 额度预检与定时器续跑六个需求);
   // BUG-18 的 delta:lifecycle 一个 ADDED 组(PR 检查核验与 merging 态重钉);
   // BUG-19 的 delta:lifecycle 一个 MODIFIED 组(重启兜底与防撞车 + 接口降级与
-  // 审计——定时器去锁化为纯闹钟)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"] };
+  // 审计——定时器去锁化为纯闹钟);
+  // BUG-20 的 delta:lifecycle 一个 MODIFIED 组(重启兜底与防撞车——钩子提示按
+  // 断点状态分流,时刻改北京时间)
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -258,6 +260,14 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.deepEqual(bug19.groups.flatMap((group) => group.requirements), [
     "重启兜底与防撞车",
     "接口降级与审计",
+  ]);
+  // BUG-20 的 delta:lifecycle 一个 MODIFIED 组(重启兜底与防撞车——钩子提示按断点状态分流)
+  const bug20 = validateSpecFile(
+    `openspec/changes/archive/BUG-20/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "BUG-20", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(bug20.groups.flatMap((group) => group.requirements), [
+    "重启兜底与防撞车",
   ]);
   // 主规格智能合并落位:两个需求块都在 lifecycle 主规格里,MODIFIED 块的
   // 3 个 reason 解析 scenario 与 ADDED 块的 7 个 scenario 齐全
@@ -341,11 +351,15 @@ test("dogfood specs in this repository pass their own validator", () => {
   // BUG-19 主规格合并落位:重启兜底与防撞车七 scenario(防撞车删除,凭证无关/
   // 记账不验凭证/异币唤醒按 stale 新增,定时器在役或已续跑改写),接口降级与
   // 审计四 scenario 原样保留
+  // BUG-20 主规格合并落位:同一需求改为九 scenario——「定时器在役或已续跑」拆成
+  // 「额度暂停且定时器在役」「派发进行中且定时器在役」「已续跑」三个,其余六个原样
   const restartRequirement = lifecycle.requirements.find((requirement) => requirement.name === "重启兜底与防撞车");
   assert.deepEqual(restartRequirement.scenarios, [
     "到期或定时器丢失时注入续跑",
     "无断点零副作用",
-    "定时器在役或已续跑",
+    "额度暂停且定时器在役",
+    "派发进行中且定时器在役",
+    "已续跑",
     "派发路径凭证无关",
     "记账不验凭证",
     "异币唤醒按 stale",

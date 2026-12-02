@@ -120,10 +120,13 @@ unchanged and `/hulane_resume` stays the manual fallback. The key is read from `
 written to the audit trail, checkpoints, hook output, or errors. Any other session
 model gets `enabled=false` and the normal flow. The `UserPromptSubmit` and
 `SessionStart` hooks only read checkpoints under `<control dir>/quota-resume/`
-and inject a resume hint once a timer is gone — the fallback after the app quits;
-with `enabled=false` they stay silent, like the tool. Requires the ZCode App to
-stay open: no Cron and no external process. See
-`openspec/changes/archive/REQ-17/decisions.md`.
+and hint by checkpoint state (BUG-20): with the timer process alive they only
+announce the state, never a resume instruction — "taken over by the timer" for a
+quota-paused item, "dispatch in flight, the timer is only an alarm" for a running
+dispatch — with times in Beijing time; once a timer is gone they inject the
+resume hint — the fallback after the app quits; with `enabled=false` they stay
+silent, like the tool. Requires the ZCode App to stay open: no Cron and no
+external process. See `openspec/changes/archive/REQ-17/decisions.md`.
 
 Quota-resume side files never touch `state.json`; all of them live under
 `<control dir>/quota-resume/`:
