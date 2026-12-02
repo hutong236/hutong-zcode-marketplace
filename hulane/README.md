@@ -69,6 +69,10 @@ from affaan-m/ECC (MIT), lightly rewritten.
   `GIT_CONFIG_*` injection; ② staged-content hygiene on `git commit` (skipped
   for `--amend`) — reads the index (`git show :<path>`), flags secret shapes
   (placeholder-exempted), `debugger`, and `console.log` with file:line reasons.
+  While a merge is in progress (`MERGE_HEAD` parses as a commit; an unparseable
+  `MERGE_HEAD` falls back to the whole-file scan), only lines absent from both
+  `HEAD:<path>` and `MERGE_HEAD:<path>` are checked — lines carried in by the
+  merged branch (present on either side) are not flagged.
 - Edit/Write PreToolUse (`hooks/discipline.mjs`): modifying an existing
   linter/formatter config file is denied — fix the code instead of weakening
   the check config. First-time creation is allowed; build/test configs
@@ -89,8 +93,17 @@ nested shells (`sh -c "git commit --no-verify"`) are verified false negatives
 — the head-of-segment walk stops at the wrapper's own flag tokens and never
 reaches git; `--amend` may smuggle newly staged content past the hygiene scan;
 Bash-side redirections that overwrite a protected lint config
-(`echo x > .eslintrc.js`) are not caught in v1.
-See `openspec/changes/archive/REQ-9/decisions.md`.
+(`echo x > .eslintrc.js`) are not caught in v1. The merge-mode relaxation
+(BUG-21) keys on `MERGE_HEAD` alone, so these residuals stay: a squash merge, a
+cherry-pick / revert stopped on a conflict, and a rebase stopped on a pick
+conflict carry no `MERGE_HEAD` and still get the whole-file scan; an octopus
+merge exempts only the first `MERGE_HEAD` parent; a hand-forged
+`.git/MERGE_HEAD` naming a real commit that holds the offending lines earns the
+exemption (same tier as the `--amend` gap — it takes construction); a
+well-formed 40-hex id of a nonexistent object counts as a merge in progress,
+but `git commit` itself then fails, so nothing lands.
+See `openspec/changes/archive/REQ-9/decisions.md` and
+`openspec/changes/archive/BUG-21/decisions.md` (⑧).
 
 Native capability specs (V3.6.0): behavior baselines live at
 `openspec/specs/<capability>/spec.md`; the Planner drafts an
