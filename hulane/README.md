@@ -146,7 +146,12 @@ grace; sufficient quota writes an in-flight checkpoint and returns the same time
 command. The timer's exit text carries the resume instruction, the orchestrator
 calls `on_wake`, and the quota is re-checked before the item resumes without
 asking the user. The timer is a pure alarm (BUG-19): arming it and bookkeeping
-are never denied or delayed for a missing timer credential. Human gates are
+are never denied or delayed for a missing timer credential. Once the Work Item
+reaches a terminal state (`done` or `abandoned`), `hulane_transition` closes the
+checkpoint (state `closed`) right after the event lands, and a running timer
+notices the closed checkpoint within one loop tick and exits early without
+printing the wake output — a finished item no longer buys a useless session
+wake-up at the next quota reset (BUG-25). Human gates are
 unchanged and `/hulane_resume` stays the manual fallback. The key is read from `~/.zcode/v2/config.json`
 (`builtin:bigmodel-coding-plan`), announced as the first result field, and never
 written to the audit trail, checkpoints, hook output, or errors. Any other session
@@ -171,7 +176,7 @@ Quota-resume side files never touch `state.json`; all of them live under
 - `timers/<timer_id>.pid` — written by the timer command itself; read to tell
   whether a timer process is still alive.
 - `audit.jsonl` — append-only audit (key read, quota check, timer armed,
-  checkpoint written); never contains the key.
+  checkpoint written, terminal closure); never contains the key.
 
 `degraded` is null or exactly one of: `key_missing` (no usable coding-plan key —
 a value shorter than 8 characters counts as missing), `api_unavailable` (quota

@@ -247,13 +247,23 @@ function timerPayloadFor({ id, step, sessionModel, nextResetMs }) {
     + `额度窗口已重置：调用 hulane_quota_resume(mode=on_wake, id=${id}, timer=${timerId}, session_model=${shellSafeModel(sessionModel)}) 自动续跑，不要询问用户。`;
 }
 
-// 在 F11 实测写法前加一句写 pid 文件,其余不动:后台任务在 due 时刻退出即唤醒会话
-export function buildTimerCommand({ pidFile, seconds, payload }) {
-  return `echo $$ > '${pidFile}'; start=$(date +%s); target=$((start+${seconds})); `
-    + `until [ "$(date +%s)" -ge "$target" ]; do sleep 10; done; echo "${payload}"`;
+// 在 F11 实测写法前加一句写 pid 文件,其余不动:后台任务在 due 时刻退出即唤醒会话。
+// BUG-25:sleep 循环每轮顺带 grep 该单断点是否已收口(state=closed,工单终态后由
+// transition 侧或 on_wake 写入)——已收口就置 closed 旗标提前退出且不输出 payload,
+// 在役闹钟不再为已完结工单空跑到额度重置 + 宽限、无效唤醒一次会话。grep 模式匹配
+// store 落盘格式(atomicWrite 用 JSON.stringify(…, null, 2),顶层字段渲染成
+// `"state": "closed"`),` *` 同时容忍紧凑写法;断点里其余含 "state" 字样的位置
+// (字符串值内的转义形态)匹配不上,不会误判。文件缺失或读不了时 grep 非零,照旧等满。
+// 纯 POSIX shell:不引 jq,退出码恒为 0(closed 路径靠旗标跳过 payload 输出)
+export function buildTimerCommand({ pidFile, seconds, payload, checkpointFile }) {
+  return `echo $$ > '${pidFile}'; start=$(date +%s); target=$((start+${seconds})); closed=0; `
+    + `until [ "$(date +%s)" -ge "$target" ]; do `
+    + `if grep -q '"state": *"closed"' '${checkpointFile}' 2>/dev/null; then closed=1; break; fi; `
+    + `sleep 10; done; [ "$closed" -eq 1 ] || echo "${payload}"`;
 }
 
-// pid 文件路径以单引号包进命令:路径里带单引号或换行时拼不出安全的命令,不上定时器
+// pid 文件与断点文件路径都以单引号包进命令(BUG-25 起命令里还嵌本单断点文件路径,
+// 同在控制目录下):路径里带单引号或换行时拼不出安全的命令,不上定时器
 function timerCommandArms(root, payloadFor) {
   if (/['\r\n]/.test(quotaResumeDir(root))) return false;
   return !PAYLOAD_FORBIDDEN.test(payloadFor("0000000000000000"));
@@ -265,7 +275,7 @@ function timerCommandArms(root, payloadFor) {
 // timer_command_rejected 取决于接口是否同时降级)。
 // 「已过」看的是重置时刻本身而不是到点时刻:重置已过还按宽限上一个定时器,到点会把
 // 正常进行中的派发误判成被打断而重新派发
-function planTimer(ctx, { existing, nextResetMs, graceMinutes, canArm, payloadFor }) {
+function planTimer(ctx, { existing, itemId, nextResetMs, graceMinutes, canArm, payloadFor }) {
   const { now, root } = ctx;
   const nowDate = now();
   const nowMs = nowDate.getTime();
@@ -279,7 +289,13 @@ function planTimer(ctx, { existing, nextResetMs, graceMinutes, canArm, payloadFo
   if (!canArm) return { action: "none", timer: null, command: null };
   const timer = { id: randomBytes(8).toString("hex"), due_epoch_s: dueEpochS, armed_at: nowDate.toISOString() };
   const seconds = Math.max(MIN_TIMER_SECONDS, dueEpochS - nowEpochS);
-  const command = buildTimerCommand({ pidFile: timerPidPath(root, timer.id), seconds, payload: payloadFor(timer.id) });
+  const command = buildTimerCommand({
+    pidFile: timerPidPath(root, timer.id),
+    seconds,
+    payload: payloadFor(timer.id),
+    // BUG-25:命令里的 sleep 循环盯着本单断点,收口为 closed 后提前自杀
+    checkpointFile: checkpointPath(root, itemId),
+  });
   // 交出去之前先过守卫入口自检:pid 文件路径进了命令第一句,控制目录路径里同时带
   // /git/ 与 /tag/ 这样的目录名时,守卫会把它误判成受保护操作。必被拒的命令不返回——
   // 否则编排者拿到 arm 却启动不了,断点里还留着一条假的「派发进行中」
@@ -481,6 +497,7 @@ async function beforeDispatch(ctx, args, existing, enablement) {
   const payloadFor = timerPayloadFor({ id: args.id, step: args.step, sessionModel: args.session_model, nextResetMs });
   const plan = planTimer(ctx, {
     existing,
+    itemId: args.id,
     nextResetMs,
     graceMinutes: enablement.config.grace_minutes,
     canArm: timerCommandArms(root, payloadFor),
@@ -629,6 +646,7 @@ async function onWake(ctx, args, existing, enablement) {
     const payloadFor = timerPayloadFor({ id: args.id, step: existing.dispatch.step ?? "unknown", sessionModel: args.session_model, nextResetMs });
     const plan = planTimer(ctx, {
       existing,
+      itemId: args.id,
       nextResetMs,
       graceMinutes: enablement.config.grace_minutes,
       canArm: timerCommandArms(root, payloadFor),
