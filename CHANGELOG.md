@@ -3,6 +3,15 @@
 All notable changes to `hulane` (formerly `cmdb-dev`) are recorded here.
 Versions follow Semantic Versioning.
 
+## [3.17.0] - 2026-12-03
+
+### Changed
+
+- 测试临时目录登记制自清理（BUG-22）：新增共享夹具 `test/helpers/temp-dir.mjs`——`makeTempDir` 建目录即登记、`cleanupTempDirs` 只按本进程登记路径删除（无任何 glob/扫描删除）、强制 `hulane-` 前缀断言、argv 护栏兼容 node --test 默认发现；13 个既有套件的 mkdtemp 临时目录全部接入 + 文件级 after 清理并断言净增 0。新增卫生总账套件 `test/temp-hygiene.test.mjs`：递归枚举 test/ 套件（与 node --test 发现同口径），逐个在隔离 TMPDIR 沙箱真实重跑并断言沙箱内 `hulane-*` 条目净增 0，失败直接点名泄漏套件与目录；新增测试文件自动入账。实测全套跑完系统临时目录净增 0；全套耗时 13.4s→约 38s（沙箱重跑代价，CI 45 分钟上限内无压力）。存量约 2.3 万个历史残留目录不清理（属机器上的手工动作，按 `hulane-` 前缀 + 修改时间筛选手动删）。
+- 纪律守卫扫描范围 .mjs 数据定案（BUG-23）：`CHECKABLE_EXTENSIONS` 保持不含 `.mjs`——真实 `scanStagedContent` 对全仓 46 个 `.mjs` 逐文件实测：53 条命中全部是守卫自身规则文本与测试夹具字面量（真实调试残留 0），纳入会让非合并提交触碰守卫源码/其测试/记账文件即被整文件扫描误拦（`specs.test.mjs` 为可检扩展名面内改动频率最高的文件）；审批包里「CLI 合法 console.log 误拦」的担忧被数据否定（全部 CLI 入口走 `process.stdout/stderr.write`）。裁决句与新场景「.mjs 暂存内容不在检测面」写入 execution-discipline 规格（原场景逐字保留），排除理由、两个口径快照（基线 53 条 / 本单夹具落地后 56 条，均 100% 夹具）与重新纳入前置条件（测试文件/夹具感知的豁免语义，另立工单）入归档 decisions 与 README 已知缺口。行为零改动。
+- 纪律守卫扫 --continue 类提交（BUG-24）：`COMMIT_TRIGGER` 纯加法扩展覆盖 `git merge/cherry-pick/revert/rebase --continue`——冲突解决收尾不再绕过提交内容卫生检查。四形态行归属经真实临时仓实测定案：merge 复用 BUG-21 的 MERGE_HEAD 两侧父版本归属；cherry-pick 另一侧=CHERRY_PICK_HEAD（被拣提交树含带入行）；revert 另一侧=**REVERT_HEAD^**（恢复行只在被还原提交的父版本树里，取本体会把干净恢复的历史违规行整批误拦）；rebase --continue 无状态文件，按非合并整文件扫描（不造新豁免，fail-safe）。`mergeHeadOf` 泛化为 `otherSideOf`（探测序列 MERGE_HEAD → CHERRY_PICK_HEAD → REVERT_HEAD^，全不可得走整扫）；`git commit`/`--amend` 语义逐字不变，guard 解析硬化（单操作计数/引号外锚定）零改动。execution-discipline 规格 +5 场景（原 8 逐字保留），README Known gaps 收窄且如实保留残差（squash merge 与 rebase pick 冲突仍整扫；`git -c` 锚定绕过为既有同类残差）。
+- 工单终态自动收口额度断点 + 定时器自杀（BUG-25）：`hulane_transition` 落终态事件（issue_closed / abandon）且 persist 完全落库后，自动把该单额度断点置 closed（形状与 on_wake 终态分支同构；断点缺失/已 closed 静默跳过，损坏 JSON/写盘失败降级为审计事件 `checkpoint_close_failed`，绝不阻断状态机转换、工具响应形状不变）；定时器命令 sleep 循环每轮检查断点已 closed 即提前退出且不输出唤醒 payload——已完结工单的在役闹钟不再空跑到额度重置 + 宽限、无效唤醒一次会话（2026-12-03 实证：BUG-20/21 收尾后两个闹钟原定 04:46 才收尾，编排者被迫提前手工收口+撤闹钟）。lifecycle 规格「派发断点与定时器」「额度暂停」MODIFIED（补 closed 例外），需求 13 条不变；三模式语义、既有审计事件形状、钩子三态提示零改动。已知过渡期现象：合入前已启动的旧定时器无自杀能力，跑到宽限结束为止。
+
 ## [3.16.0] - 2026-12-03
 
 ### Changed
