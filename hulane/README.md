@@ -102,8 +102,27 @@ merge exempts only the first `MERGE_HEAD` parent; a hand-forged
 exemption (same tier as the `--amend` gap — it takes construction); a
 well-formed 40-hex id of a nonexistent object counts as a merge in progress,
 but `git commit` itself then fails, so nothing lands.
-See `openspec/changes/archive/REQ-9/decisions.md` and
-`openspec/changes/archive/BUG-21/decisions.md` (⑧).
+The extension list intentionally excludes `.mjs` (BUG-23, ruled on data,
+2026-12-03): sweeping this repository's 46 existing `.mjs` files with the line
+rules flags 53 hits on 4 files at the baseline snapshot (56 once this
+repository's own BUG-23 regression fixtures land — still 100% fixture
+literals, zero real residue) — every one is the guard's own rule text
+(`discipline.mjs`), its own test fixtures (`discipline`/`quota-resume`/`specs`
+test literals must carry real violation shapes verbatim), while the other 42
+files hold zero real debug residue; all CLI entries print through
+`process.stdout/stderr.write`, so the "legitimate CLI `console.log`" concern
+never materialized. Under the non-merge whole-file-scan semantics each hit is a
+permanent false-block point for that file, and `test/specs.test.mjs` — the most
+frequently touched file within the guard's scannable extension face (13 commits
+of spec bookkeeping; repo-wide leaders such as `README.md` and `marketplace.json`
+are `.md`/`.json` and never in the scan face) —
+would turn every bookkeeping commit into a stop-and-wait (the exact REQ-3
+failure mode). Re-inclusion therefore first needs new exemption semantics
+(test-file / fixture-aware scoping, option B in the Gate A package), which
+stays out of scope until a dedicated item lands it.
+See `openspec/changes/archive/REQ-9/decisions.md`,
+`openspec/changes/archive/BUG-21/decisions.md` (⑧), and
+`openspec/changes/archive/BUG-23/decisions.md`.
 
 Native capability specs (V3.6.0): behavior baselines live at
 `openspec/specs/<capability>/spec.md`; the Planner drafts an

@@ -856,3 +856,33 @@ test("BUG-21 impl: both parents are looked up once a file has a candidate line",
     ["show", `${mergeHead}:src/app.ts`],
   ]);
 });
+
+// ── BUG-23:.mjs 刻意不在提交内容卫生检测面(数据定案,现状回归) ────────────────
+//
+// 2026-12-03 全仓实测(数据见 openspec/changes/archive/BUG-23/decisions.md):46 个
+// .mjs 的行规则命中面 53 条全部是守卫自身规则文本与测试夹具字面量,其余 42 个文件
+// 0 行真实调试残留;纳入 .mjs 后非合并提交触碰守卫源码、其测试与记账文件
+// (specs.test.mjs 是本仓改动频率最高的文件)即被整文件扫描误拦,豁免语义(方案 B)
+// 超出本单授权。故维持排除。若未来实施纳入/豁免,本段用例随之改写。
+test("BUG-23: a staged .mjs file stays outside the commit-quality scan while the same .js content is denied", () => {
+  const root = plainRepository();
+  try {
+    // .mjs 带全部三类违规形状:现状(扩展名清单不含 .mjs)必须整体放行
+    const violationLines = [
+      'console.log("debug residue");',
+      "debugger;",
+      'const anthropicKey = "sk-ant-ABCDEFGHIJKLMNOPQRSTUVWXYZ12";',
+    ];
+    stage(root, "src/tool.mjs", violationLines.join("\n") + "\n");
+    assert.deepEqual(scanStagedContent(root, "git commit"), []);
+    assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "feat: tool"' }).allowed, true);
+    // 对照:同内容的 .js 仍被拦——排除面只在扩展名清单,不是检测逻辑放水
+    stage(root, "src/tool.js", violationLines.join("\n") + "\n");
+    const violations = scanStagedContent(root, "git commit");
+    assert.ok(violations.length > 0, "the same content in .js must stay checkable");
+    assert.ok(violations.every((entry) => entry.reason.startsWith("src/tool.js:")), violations.map((entry) => entry.reason).join(";"));
+    assert.equal(evaluateDisciplineBash({ cwd: root, command: 'git commit -m "feat: tool"' }).allowed, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
