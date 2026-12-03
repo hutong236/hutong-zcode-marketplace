@@ -1,10 +1,18 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { runPreflight } from "../hulane/scripts/lib/preflight.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 // REQ-11 最小离线容忍的契约测试:GitHub 依赖检查归入 online_required 分组,
 // 只有本地硬项(git/origin/workflow 文件/镜像 workflow)才判 NOT_READY。
@@ -12,7 +20,7 @@ import { runPreflight } from "../hulane/scripts/lib/preflight.mjs";
 
 // 本地硬项全绿的最小仓库:origin 远端 + PR checks workflow 两个文件、无 Dockerfile
 function localReadyRepository() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-preflight-"));
+  const root = makeTempDir("hulane-preflight-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root });
   execFileSync("git", ["config", "user.name", "Hulane Test"], { cwd: root });
@@ -26,7 +34,7 @@ function localReadyRepository() {
 
 // 失败垫片:让指定命令(git/gh)每次调用必败,模拟工具缺失或网络不可达
 function withFailingShims(names, fn) {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-preflight-bin-"));
+  const bin = makeTempDir("hulane-preflight-bin-");
   for (const name of names) {
     fs.writeFileSync(path.join(bin, name), "#!/bin/sh\necho \"simulated failure\" >&2\nexit 1\n", { mode: 0o755 });
   }

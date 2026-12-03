@@ -1,7 +1,6 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { applyEvent, createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import {
@@ -16,6 +15,15 @@ import {
   stateLabel,
   syncItemToGitHub,
 } from "../hulane/scripts/lib/github-state.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 test("GitHub state comment round-trips", () => {
   const item = createWorkItem({
@@ -87,7 +95,7 @@ test("historical Done remains readable without fabricating V2 evidence", () => {
 });
 
 function temporaryRoot() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "hulane-github-state-"));
+  return makeTempDir("hulane-github-state-");
 }
 
 function seedMeta(root, itemId, entry) {

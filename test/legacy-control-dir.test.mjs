@@ -1,7 +1,6 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
@@ -9,12 +8,21 @@ import { getItem, initializeRepositoryState, readStore, resolveControlDir } from
 import { readGithubMeta } from "../hulane/scripts/lib/github-state.mjs";
 import { worktreePath } from "../hulane/scripts/lib/worktree.mjs";
 import { evaluateCommand } from "../hulane/hooks/guard.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 // V3.0.0 更名前初始化的仓库只有 .cmdb-dev/state.json:新插件必须整体继续
 // 使用旧控制根,guard 拦截、状态读写、授权与 worktree 都不能断档
 
 function legacyRepository({ withHulaneStore = false } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-legacy-"));
+  const root = makeTempDir("hulane-legacy-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   const item = { ...createWorkItem({
     id: "REQ-90",

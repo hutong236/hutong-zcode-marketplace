@@ -3,7 +3,6 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -17,13 +16,22 @@ import {
   isProtectedConfigName,
   scanStagedContent,
 } from "../hulane/scripts/lib/discipline.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const guardHook = path.join(repositoryRoot, "hulane", "hooks", "guard.mjs");
 const disciplineHook = path.join(repositoryRoot, "hulane", "hooks", "discipline.mjs");
 
 function plainRepository() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-"));
+  const root = makeTempDir("hulane-discipline-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   for (const [key, value] of [["user.email", "test@example.com"], ["user.name", "Hulane Test"]]) {
     execFileSync("git", ["config", key, value], { cwd: root });
@@ -189,7 +197,7 @@ test("acceptance 6/8: protected config names, case variants, wildcards and non-p
 });
 
 test("acceptance 6/7: existing protected configs deny, first-time creation allows, lstat errors fail closed", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-edit-"));
+  const root = makeTempDir("hulane-discipline-edit-");
   const existing = path.join(root, ".eslintrc.js");
   fs.writeFileSync(existing, "module.exports = {};\n");
   assert.equal(evaluateDisciplineEdit({ filePath: existing }).allowed, false);
@@ -299,7 +307,7 @@ test("acceptance 11: debugger and console.log deny, comments pass, amend and non
   stage(empty, "README.md", "# docs only\n");
   assert.deepEqual(scanStagedContent(empty, "git commit"), []);
   assert.equal(evaluateDisciplineBash({ cwd: empty, command: 'git commit -m "docs"' }).allowed, true);
-  const notGit = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-nogit-"));
+  const notGit = makeTempDir("hulane-discipline-nogit-");
   assert.equal(scanStagedContent(notGit, "git commit"), null);
   assert.equal(scanStagedContent(root, "npm run build"), null, "non-commit commands never trigger the scan");
 });
@@ -315,7 +323,7 @@ test("acceptance 12: git-bypass discipline applies globally, including non-hulan
   }));
   assert.equal(output.permissionDecision, "deny");
   assert.match(output.permissionDecisionReason, /Git 钩子不可绕过/);
-  const notGit = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-anywhere-"));
+  const notGit = makeTempDir("hulane-discipline-anywhere-");
   assert.equal(evaluateDisciplineBash({ cwd: notGit, command: "git merge --no-verify" }).allowed, false);
 });
 
@@ -399,7 +407,7 @@ test("acceptance 15: a discipline deny outranks whitelist and token authorizatio
 // ── Edit/Write 薄入口协议(hooks/discipline.mjs) ─────────────────────────────
 
 test("discipline Edit/Write entry speaks the PreToolUse protocol with file_path and file fallbacks", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-entry-"));
+  const root = makeTempDir("hulane-discipline-entry-");
   const existing = path.join(root, ".eslintrc.js");
   fs.writeFileSync(existing, "module.exports = {};\n");
 
@@ -460,8 +468,8 @@ test("clean staged content commits without discipline interference", () => {
 //   · 临时仓初始分支名受 init.defaultBranch 影响(main 或 master),用例里的「main
 //     一侧」都指它,下面统称 trunk。
 //
-// 本段自建的临时仓在文件跑完后统一删除:既有用例不清理属既有问题,本单不动;新用例
-// 不再往系统临时目录追加残留。
+// 本段自建的临时仓与全文件其他临时目录一样经 makeTempDir 登记,文件跑完后由文件级
+// after 钩子按记录路径统一删除(BUG-22),不再往系统临时目录追加残留。
 
 const MERGE_HEAD_PROBE = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
 const BASE_APP = [
@@ -484,18 +492,14 @@ function gitIn(root, args) {
   return spawnSync("git", args, { cwd: root, encoding: "utf8" });
 }
 
-// 本段自建的临时仓,文件跑完后由下面的 after 钩子统一删除
-const mergeRepositories = [];
-after(() => {
-  for (const root of mergeRepositories) fs.rmSync(root, { recursive: true, force: true });
-});
+// 本段自建的临时仓经 plainRepository→makeTempDir 登记,文件跑完后由文件级 after
+// 钩子按记录路径统一删除(BUG-22 起全文件统一清理,不再各自为政)
 
 // 合并用例的临时仓:在 plainRepository 之上关掉两项全局配置可能带来的干扰——提交签名
 // (commit.gpgsign=true 的机器上非交互提交会卡在签名提示上)与换行符转换(CRLF 用例
 // 要求暂存区与父版本都是原始 blob)
 function mergeRepository() {
   const root = plainRepository();
-  mergeRepositories.push(root);
   for (const [key, value] of [["commit.gpgsign", "false"], ["core.autocrlf", "false"]]) {
     execFileSync("git", ["config", key, value], { cwd: root });
   }
@@ -568,7 +572,7 @@ function headSideMerge() {
 // 用 git 自带的 trace2 事件日志(GIT_TRACE2_EVENT,git ≥ 2.22)记下 fn 期间每次 git 调用的
 // 参数,用来核对父版本查询有没有发生——不改 PATH、不加垫片
 function gitCallsDuring(fn) {
-  const trace = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-discipline-trace-")), "git.jsonl");
+  const trace = path.join(makeTempDir("hulane-discipline-trace-"), "git.jsonl");
   const original = process.env.GIT_TRACE2_EVENT;
   process.env.GIT_TRACE2_EVENT = trace;
   try {
