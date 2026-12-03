@@ -3,6 +3,13 @@
 All notable changes to `hulane` (formerly `cmdb-dev`) are recorded here.
 Versions follow Semantic Versioning.
 
+## [3.16.0] - 2026-12-03
+
+### Changed
+
+- 额度续跑钩子提示按断点状态分流（BUG-20）：`quotaResumeHint` 分支①此前把「派发进行中（armed / in_flight）+ 定时器存活」与「额度暂停（paused）」统一说成「已由定时器接手…请勿手动续跑」——派发正常运行时每条用户消息都注入与事实不符的提示，编排者会把「等定时器唤醒」误当成解卡选项报给用户（REQ-3 当晚实证三次）。现按断点状态分流：paused 保留「已由定时器接手」；其余在办断点改为「派发进行中；定时器只是到点闹钟，不接管也不打断当前流程，请勿重复派发」；「正在续跑」与到期续跑分支不变。提示中的时刻由 UTC ISO 统一为北京时间 `YYYY-MM-DD HH:mm:ss +08:00`（`formatBeijing` 下沉到 store 模块并导出，定时器 payload 改为引用同一函数，文本不变）。lifecycle 规格「重启兜底与防撞车」MODIFIED（需求 13 条不变，场景 66→68）。SKILL、hooks、工具、状态机、schema、守卫零改动。
+- 纪律守卫合并提交不再误拦既有行（BUG-21）：提交内容卫生检查 `scanStagedContent` 此前对暂存文件整份内容逐行扫描，合并 main 时 main 自带的历史 `console.log` 随合并进入暂存区，`git commit` 必被拦（REQ-3 实证：107 个文件已暂存零冲突仍被拒两次，流程停等约 7 分钟）。现合并进行中（`MERGE_HEAD` 可解析为提交）只报告 `HEAD` 与 `MERGE_HEAD` 两侧都不存在的行——来自任一侧的既有行不视为本次新增；冲突解决时新写入的 `console.log` / `debugger` / 密钥行照拦（行号取暂存区行号）；判定不可得按非合并处理（整文件扫描，行为不变）；无候选违规行的文件不取父版本（惰性，200 文件上限时约 3 秒降到 1 秒级，避开 PreToolUse 钩子 5 秒超时）。检查入口、触发判定、上限、逃生口、fail-closed 全部不动。已知残留如实写入 README（squash / cherry-pick / revert / rebase pick 冲突无 `MERGE_HEAD` 仍整文件扫描、章鱼合并只豁免首行父提交、蓄意伪造 `MERGE_HEAD` 等）。execution-discipline 规格「提交内容卫生检查」MODIFIED（需求 5 条不变，场景 23→25）。
+
 ## [3.15.0] - 2026-12-02
 
 ### Changed
