@@ -170,7 +170,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-25", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-24", "BUG-25", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
@@ -187,8 +187,10 @@ test("dogfood specs in this repository pass their own validator", () => {
   // 两侧父版本都没有的行);
   // BUG-23 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——.mjs 刻意不在
   // 检测面的数据定案,原七个场景逐字保留+新增一个场景,行为零改动);
+  // BUG-24 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——四种 --continue
+  // 收尾形态补触发与行归属,原八个场景逐字保留+新增五个场景);
   // BUG-25 的 delta:lifecycle 一个 MODIFIED 组(派发断点与定时器 + 额度暂停)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-25": ["MODIFIED"] };
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-24": ["MODIFIED"], "BUG-25": ["MODIFIED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -394,10 +396,22 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.deepEqual(bug23.groups.flatMap((group) => group.requirements), [
     "提交内容卫生检查",
   ]);
+  // BUG-24 的 delta:execution-discipline 一个 MODIFIED 组(提交内容卫生检查——
+  // 四种 --continue 收尾形态补触发与行归属)
+  const bug24 = validateSpecFile(
+    `openspec/changes/archive/BUG-24/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "BUG-24", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(bug24.groups.flatMap((group) => group.requirements), [
+    "提交内容卫生检查",
+  ]);
   // BUG-21 主规格合并落位:提交内容卫生检查七 scenario(原五个逐字保留,合并提交不误拦
   // 既有行/合并冲突解决时新写入的违规行仍拦新增),需求仍 5 条
   // BUG-23 主规格合并落位:同一需求补 .mjs 排除条款与「.mjs 暂存内容不在检测面」
   // 场景(排尾追加),BUG-21 的七 scenario 逐字保留
+  // BUG-24 主规格合并落位:同一需求正文改写触发与归属条款(四种 --continue 收尾
+  // 形态 + merge/cherry-pick/revert 的另一侧状态),BUG-23 的八 scenario 逐字保留,
+  // 五个新场景(--continue 四形态 + 非 --continue 不触发)排尾追加,需求仍 5 条
   const discipline = validateSpecFile(
     `${SPECS_DIR}/hulane-execution-discipline/${CAPABILITY_SPEC_FILE}`,
     fs.readFileSync(path.join(specsRoot, "hulane-execution-discipline", CAPABILITY_SPEC_FILE), "utf8"),
@@ -412,6 +426,11 @@ test("dogfood specs in this repository pass their own validator", () => {
     "合并提交不误拦既有行",
     "合并冲突解决时新写入的违规行仍拦",
     ".mjs 暂存内容不在检测面",
+    "merge --continue 触发两侧归属检查",
+    "cherry-pick --continue 触发两侧归属检查",
+    "revert --continue 触发两侧归属检查",
+    "rebase --continue 按整文件扫描",
+    "非 --continue 形态不触发",
   ]);
   // BUG-25 的 delta:lifecycle 一个 MODIFIED 组(派发断点与定时器 + 额度暂停——
   // 工单终态后断点收口 + 定时器命令 closed 自杀)
