@@ -1,11 +1,19 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { applyEvent, createWorkItem, isTerminalState, nextLocalWorkItemNumber, normalizeWorkItem, STATES, TERMINAL_STATES, validateWorkItem, validateWorkItemInput } from "../hulane/scripts/lib/state-machine.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const sha = "a".repeat(40);
 const digest = `sha256:${"b".repeat(64)}`;
@@ -906,7 +914,7 @@ test("omitted delivery flags default to the documented false/true policy (AC-5)"
 });
 
 test("the compatibility CLI defaults omitted flags to false/true (AC-5)", () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-cli-default-")));
+  const root = fs.realpathSync(makeTempDir("hulane-cli-default-"));
   execFileSync("git", ["init", "-q"], { cwd: root });
   const cli = path.join(repositoryRoot, "hulane", "scripts", "hulane-state.mjs");
   const result = spawnSync(process.execPath, [cli, "new", "--title", "CliDefault", "--risk", "low", "--delivery-reason", "batched release"], {

@@ -1,7 +1,6 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -9,11 +8,20 @@ import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import { writeStore } from "../hulane/scripts/lib/state-store.mjs";
 import { issueAuthorization, issueReleaseAuthorization } from "../hulane/scripts/lib/authorization.mjs";
 import { analyzeCommand, evaluateCommand } from "../hulane/hooks/guard.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const EXEMPT_REMOTE = "https://github.com/hutong236/hutong-zcode-marketplace.git";
 
 function managedRepository({ allowlist, overrides = {} } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-guard-"));
+  const root = makeTempDir("hulane-guard-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   const item = { ...createWorkItem({
     id: "REQ-66",
@@ -34,9 +42,9 @@ function managedRepository({ allowlist, overrides = {} } = {}) {
 // release 通道夹具:hulane 管理仓 + 本地 bare origin(main 已推送),
 // 使 release 令牌签发的 ls-remote 校验可离线复现
 function releaseManagedRepository() {
-  const origin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-guard-origin-")));
+  const origin = fs.realpathSync(makeTempDir("hulane-guard-origin-"));
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-guard-release-")));
+  const root = fs.realpathSync(makeTempDir("hulane-guard-release-"));
   execFileSync("git", ["init", "-q", "-b", "main", root]);
   for (const [key, value] of [["user.email", "test@example.com"], ["user.name", "Hulane Test"]]) {
     execFileSync("git", ["config", key, value], { cwd: root });
@@ -444,7 +452,7 @@ test("chained same-action operations are denied by count before any token consum
 // 共 8 条逐条单调用,裁决与修复前一致(断流防线)
 test("zero false-positive matrix: five SKILL forms, two release legs, allowlisted remote (AC-4)", () => {
   // 1) push 令牌形态:pr_open 真实分支与 worktree 钉死
-  const pushRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-guard-matrix-")));
+  const pushRoot = fs.realpathSync(makeTempDir("hulane-guard-matrix-"));
   execFileSync("git", ["init", "-q"], { cwd: pushRoot });
   const branch = execFileSync("git", ["branch", "--show-current"], { cwd: pushRoot, encoding: "utf8" }).trim();
   const pushItem = { ...createWorkItem({

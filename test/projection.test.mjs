@@ -1,13 +1,21 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import { writeProjection } from "../hulane/scripts/lib/projection.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 test("projection refresh updates frontmatter without replacing the note body", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-projection-"));
+  const root = makeTempDir("hulane-projection-");
   const item = createWorkItem({
     id: "REQ-55",
     issue_number: 55,
@@ -28,7 +36,7 @@ test("projection refresh updates frontmatter without replacing the note body", (
 });
 
 test("projection exposes spec-sync fields and refreshes them with state", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-projection-specs-"));
+  const root = makeTempDir("hulane-projection-specs-");
   const item = createWorkItem({
     id: "REQ-56",
     issue_number: 56,

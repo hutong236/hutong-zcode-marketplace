@@ -1,17 +1,25 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import { writeStore } from "../hulane/scripts/lib/state-store.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function managedRepository() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-hooks-"));
+  const root = makeTempDir("hulane-hooks-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   const item = { ...createWorkItem({
     id: "REQ-66",
@@ -92,11 +100,11 @@ test("session context distinguishes non-git directories, broken stores, and unin
   }).stdout).hookSpecificOutput.additionalContext;
 
   // 非 Git 仓:worktree 报告
-  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-ctx-plain-"));
+  const plain = makeTempDir("hulane-ctx-plain-");
   assert.match(run(plain), /not a Git worktree/);
 
   // 未初始化 Git 仓:提示不变
-  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-ctx-empty-"));
+  const empty = makeTempDir("hulane-ctx-empty-");
   execFileSync("git", ["init", "-q"], { cwd: empty });
   assert.match(run(empty), /not initialized; run hulane_preflight/);
 

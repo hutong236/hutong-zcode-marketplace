@@ -1,7 +1,6 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -9,13 +8,22 @@ import { TOOL_DEFINITIONS, callTool } from "../hulane/mcp/tools.mjs";
 import { validateInput } from "../hulane/mcp/validate.mjs";
 import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import { writeStore } from "../hulane/scripts/lib/state-store.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const server = path.join(repositoryRoot, "hulane", "mcp", "server.mjs");
 const pluginRoot = path.join(repositoryRoot, "hulane");
 
 function gitRepository() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-mcp-"));
+  const root = makeTempDir("hulane-mcp-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root });
   execFileSync("git", ["config", "user.name", "Hulane Test"], { cwd: root });
@@ -362,7 +370,7 @@ const openWorkItemArgs = {
 };
 
 test("open_work_item validates input before creating the GitHub Issue", () => {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-open-"));
+  const sandbox = makeTempDir("hulane-open-");
   const root = gitRepository();
   withFakeGh(sandbox, () => {
     // 历史六犯：non-runtime 发版策略缺 delivery_reason
@@ -390,7 +398,7 @@ test("open_work_item validates input before creating the GitHub Issue", () => {
 });
 
 test("open_work_item creates locally with zero gh calls while GitHub is unreachable", () => {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-offline-open-"));
+  const sandbox = makeTempDir("hulane-offline-open-");
   const root = gitRepository();
   withOfflineGh(sandbox, () => {
     const result = callTool("hulane_open_work_item", openWorkItemArgs, { cwd: root });
@@ -411,7 +419,7 @@ test("open_work_item creates locally with zero gh calls while GitHub is unreacha
 });
 
 test("local numbering merges REQ and BUG prefixes and never collides", () => {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-local-number-"));
+  const sandbox = makeTempDir("hulane-local-number-");
   const root = gitRepository();
   const req9 = createWorkItem({ id: "REQ-9", issue_number: 9, title: "Nine", risk_level: "low", delivery_required: false, delivery_reason: "docs", skip_allowed: true });
   const bug8 = createWorkItem({ id: "BUG-8", issue_number: 8, title: "Eight", risk_level: "low", delivery_required: false, delivery_reason: "docs", skip_allowed: true });
@@ -425,7 +433,7 @@ test("local numbering merges REQ and BUG prefixes and never collides", () => {
 });
 
 test("pending transitions flow offline with unified sync degradation", () => {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-offline-flow-"));
+  const sandbox = makeTempDir("hulane-offline-flow-");
   const root = gitRepository();
   withOfflineGh(sandbox, () => {
     callTool("hulane_open_work_item", { ...openWorkItemArgs, risk_level: "medium", size: "standard", spec_sync_required: false }, { cwd: root });
@@ -473,7 +481,7 @@ test("pending transitions flow offline with unified sync degradation", () => {
 });
 
 test("issue_created is reserved for the flush tool", () => {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-reserved-"));
+  const sandbox = makeTempDir("hulane-reserved-");
   const root = gitRepository();
   withOfflineGh(sandbox, () => {
     callTool("hulane_open_work_item", openWorkItemArgs, { cwd: root });
@@ -489,7 +497,7 @@ test("issue_created is reserved for the flush tool", () => {
 });
 
 function flushSandbox(prefix) {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const sandbox = makeTempDir(prefix);
   const root = gitRepository();
   const item = createWorkItem({
     id: "REQ-9",

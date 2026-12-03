@@ -6,7 +6,7 @@
 // 每条用例仍显式注入依赖:假的 fetch、指向临时文件的配置路径、指向临时日志的目录、
 // now、控制根。全程不联网、不读真实配置。
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -36,12 +36,21 @@ import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import { writeStore } from "../hulane/scripts/lib/state-store.mjs";
 import { evaluateDisciplineBash } from "../hulane/scripts/lib/discipline.mjs";
 import { evaluateCommand } from "../hulane/hooks/guard.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const networkForbidden = () => {
   throw new Error("network access is forbidden in quota-resume tests");
 };
 globalThis.fetch = networkForbidden;
-const sandboxHome = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-quota-home-"));
+const sandboxHome = makeTempDir("hulane-quota-home-");
 process.env.HOME = sandboxHome;
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -88,7 +97,7 @@ function setItemStatus(root, status, patch = {}) {
 }
 
 function managedRepository(status = "doing", itemPatch = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-quota-"));
+  const root = makeTempDir("hulane-quota-");
   execFileSync("git", ["init", "-q"], { cwd: root });
   setItemStatus(root, status, itemPatch);
   return root;
@@ -117,7 +126,7 @@ function harness({
   zcodeConfig, resumeConfig = {},
 } = {}) {
   const root = managedRepository(status, itemPatch);
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-quota-home-"));
+  const home = makeTempDir("hulane-quota-home-");
   const configFile = path.join(home, "zcode-v2-config.json");
   if (zcodeConfig !== null) {
     fs.writeFileSync(configFile, JSON.stringify(zcodeConfig ?? {
@@ -198,7 +207,8 @@ function assertNoSecret(...texts) {
 // 把仓库搬进一段指定的目录名下(构造路径特殊的控制目录),返回新根与以新根运行的函数;
 // run 的入参与 before() 相同(缺省即一次 before_dispatch)
 function relocate(h, ...segments) {
-  const outer = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-quota-"));
+  // outer 登记在案:整个 relocate 后的子树由文件级 after 钩子兜底删除
+  const outer = makeTempDir("hulane-quota-");
   const root = path.join(outer, ...segments);
   fs.mkdirSync(path.dirname(root), { recursive: true });
   fs.renameSync(h.root, root);
@@ -558,7 +568,7 @@ test("quota resume: a session model that is not shell-safe is replaced by a plac
 
 test("quota resume: a control directory that cannot be quoted safely gets no timer command", async () => {
   const h = harness({ used: 40 });
-  const quoted = fs.mkdtempSync(path.join(os.tmpdir(), "hulane-quota-'-"));
+  const quoted = makeTempDir("hulane-quota-'-");
   fs.renameSync(path.join(h.root, ".hulane"), path.join(quoted, ".hulane"));
   const run = () => quotaResume({ id: "REQ-17", mode: "before_dispatch", step: "coder#1", session_model: MODEL }, { ...h.deps, root: quoted });
   const proceed = await run();

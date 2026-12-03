@@ -1,13 +1,21 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { issueAuthorization, consumeAuthorization, verifyStateAuthorization, issueReleaseAuthorization, consumeReleaseAuthorization } from "../hulane/scripts/lib/authorization.mjs";
 import { createWorkItem } from "../hulane/scripts/lib/state-machine.mjs";
 import { writeStore } from "../hulane/scripts/lib/state-store.mjs";
 import { analyzeCommand, evaluateCommand } from "../hulane/hooks/guard.mjs";
+import { assertTempDirsRemoved, cleanupTempDirs, makeTempDir, recordedTempDirs } from "./helpers/temp-dir.mjs";
+
+// BUG-22:本套件自建的临时目录一律经 makeTempDir 登记,文件跑完后按记录路径统一
+// 删除(只删本进程目录,不做全局扫删),净增为 0;变异自查:去掉 cleanupTempDirs() 本钩子即红
+after(() => {
+  const dirs = recordedTempDirs();
+  cleanupTempDirs();
+  assertTempDirsRemoved(dirs);
+});
 
 const clock = () => new Date("2026-08-31T12:00:00Z");
 const sha = "a".repeat(40);
@@ -16,7 +24,7 @@ const specSynced = { specs_synced: true, specs_commit_sha: sha, spec_delta_dir: 
 
 function repositoryWithItem(status, overrides = {}) {
   // git 输出真实路径,macOS 的 /var 软链需先解析才能与夹具路径一致
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-auth-")));
+  const root = fs.realpathSync(makeTempDir("hulane-auth-"));
   execFileSync("git", ["init", "-q"], { cwd: root });
   const item = { ...createWorkItem({
     id: "REQ-25",
@@ -33,9 +41,9 @@ function repositoryWithItem(status, overrides = {}) {
 // release 令牌夹具:本地 bare origin + 已推送的初始分支(默认 main,可指定 master 等),
 // 使 git ls-remote 校验在离线环境可复现
 function releaseRepository(initialBranch = "main") {
-  const origin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-release-origin-")));
+  const origin = fs.realpathSync(makeTempDir("hulane-release-origin-"));
   execFileSync("git", ["init", "-q", "--bare", "-b", initialBranch, origin]);
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-release-")));
+  const root = fs.realpathSync(makeTempDir("hulane-release-"));
   execFileSync("git", ["init", "-q", "-b", initialBranch, root]);
   for (const [key, value] of [["user.email", "test@example.com"], ["user.name", "Hulane Test"]]) {
     execFileSync("git", ["config", key, value], { cwd: root });
@@ -261,9 +269,9 @@ test("release issuance accepts repositories whose origin default branch is maste
 });
 
 test("release issuance follows the symref default branch and ignores a stale main ref", () => {
-  const origin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-release-origin-")));
+  const origin = fs.realpathSync(makeTempDir("hulane-release-origin-"));
   execFileSync("git", ["init", "-q", "--bare", "-b", "master", origin]);
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hulane-release-")));
+  const root = fs.realpathSync(makeTempDir("hulane-release-"));
   execFileSync("git", ["init", "-q", "-b", "master", root]);
   for (const [key, value] of [["user.email", "test@example.com"], ["user.name", "Hulane Test"]]) {
     execFileSync("git", ["config", key, value], { cwd: root });
