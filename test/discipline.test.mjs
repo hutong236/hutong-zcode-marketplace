@@ -592,8 +592,8 @@ function gitCallsDuring(fn) {
     fs.rmSync(path.dirname(trace), { recursive: true, force: true });
   }
 }
-// 父版本查询:HEAD 一侧按 "HEAD:<path>" 取;MERGE_HEAD 一侧按解析出的提交号取
-// ("<40 位十六进制>:<path>")
+// 父版本查询:HEAD 一侧按 "HEAD:<path>" 取;另一侧(合并 MERGE_HEAD / 拣选
+// CHERRY_PICK_HEAD / 还原 REVERT_HEAD^)按解析出的提交号取("<40 位十六进制>:<path>")
 const isParentLookup = (args) => args[0] === "show" && /^(HEAD|MERGE_HEAD|[0-9a-f]{40}):/.test(args[1] ?? "");
 
 // 冲突骨架:两侧改 app.ts 第 4 行 → 冲突停住;main 一侧另自带一行既有
@@ -889,4 +889,296 @@ test("BUG-23: a staged .mjs file stays outside the commit-quality scan while the
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ── BUG-24:四种 --continue 收尾形态同样触发提交内容卫生检查 ──────────────────
+//
+// 用例名前缀对应 Issue #35 的验收标准:AC1 merge --continue 复用 BUG-21 两侧归属、
+// AC2 cherry-pick --continue 被拣提交即另一侧、AC3 revert --continue 另一侧是被还原
+// 提交的父版本、AC4 rebase --continue 无豁免整文件扫描、AC5 触发矩阵;impl 前缀钉
+// 父版本查询的实际取法。四种形态全部在真实临时仓里构造「冲突已解决、--continue 待
+// 执行」的 PreToolUse 现场(与 REQ-3 事故同构),豁免路径顺带做一次真实 --continue
+// 收尾(GIT_EDITOR=true 防交互),证明现场就是 git 自己认的进行中状态而非手造。
+//
+// 2026-12-03 私有临时仓实测(darwin 本机 git,数据见归档 decisions):
+//   · 停住的 merge:MERGE_HEAD 存在且收尾时仍在 → BUG-21 归属原样复用;
+//   · 停住的 cherry-pick:CHERRY_PICK_HEAD(=被拣提交)存在,无 MERGE_HEAD,被拣
+//     提交的树就是带入内容的来源 → 另一侧取 CHERRY_PICK_HEAD;
+//   · 停住的 revert:REVERT_HEAD(=被还原提交)存在,且恢复行只在 REVERT_HEAD^ 的
+//     树里(被还原提交的树里恰恰没有)→ 另一侧取 REVERT_HEAD^,取 REVERT_HEAD
+//     本身会把干净恢复的违规行整批误拦(REQ-3 同类停等);
+//   · 停住的 rebase:三种状态文件全无,只有 .git/rebase-merge 后端目录 → 整文件
+//     扫描,刻意不造新豁免。
+// 既有行不拦 + 新写违规行拦的矩阵按形态逐一落用例;本段临时仓全部经
+// plainRepository→makeTempDir 登记,文件跑完后由文件级 after 钩子按记录路径统一
+// 删除(BUG-22 登记制,净增为 0),AC5 的 plainRepository 用例另带 try/finally 提前
+// 收走(与清理钩子幂等)。
+
+// 拣选现场:被拣提交改第 1 行并在末尾带一行自己的 console.log(带入的既有违规行),
+// trunk 也改第 1 行 → 拣选停在第 1 行冲突上
+const PICKED_APP = [
+  'export const label = "picked";',
+  'export const note = "keep";',
+  "export const version = 1;",
+  "export const done = true;",
+  'console.log("picked residue");',
+].join("\n") + "\n";
+const TRUNK_PICK_APP = BASE_APP.replace('label = "base"', 'label = "trunk"');
+
+function cherryPickConflict() {
+  const root = mergeRepository();
+  const trunk = gitIn(root, ["symbolic-ref", "--short", "HEAD"]).stdout.trim();
+  stage(root, "src/app.ts", BASE_APP);
+  commitStaged(root, "base");
+  execFileSync("git", ["checkout", "-q", "-b", "side"], { cwd: root });
+  stage(root, "src/app.ts", PICKED_APP);
+  commitStaged(root, "picked side");
+  const picked = gitIn(root, ["rev-parse", "HEAD"]).stdout.trim();
+  checkout(root, trunk);
+  stage(root, "src/app.ts", TRUNK_PICK_APP);
+  commitStaged(root, "trunk side");
+  const picked_ = gitIn(root, ["cherry-pick", picked]);
+  assert.equal(picked_.status, 1, "两侧改同一行必须冲突停住");
+  // 现场核对:CHERRY_PICK_HEAD(=被拣提交)存在,MERGE_HEAD 不存在
+  assert.equal(gitIn(root, ["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"]).stdout.trim(), picked);
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 1);
+  return { root, picked };
+}
+
+// 还原现场:历史顺序 base(带 console.log)→ cleanup(删掉它)→ tip(改相邻的第 1
+// 行);还原 cleanup 停在冲突上。恢复行(console.log)在 REVERT_HEAD^ 的树里、不在
+// REVERT_HEAD(cleanup 自己的树)里——「另一侧必须取父版本」的实测依据钉在 helper 里
+const REVERT_BASE_APP = [
+  'export const label = "base";',
+  'console.log("legacy");',
+  'export const note = "keep";',
+  "export const version = 1;",
+  "export const done = true;",
+].join("\n") + "\n";
+const REVERT_CLEANUP_APP = REVERT_BASE_APP.replace('console.log("legacy");\n', "");
+const REVERT_TIP_APP = REVERT_CLEANUP_APP.replace('label = "base"', 'label = "tip"');
+// 还原落地的恢复内容:tip 的第 1 行 + 恢复回来的 console.log
+const REVERT_RESTORED_APP = REVERT_TIP_APP.replace(
+  'export const label = "tip";',
+  'export const label = "tip";\nconsole.log("legacy");',
+);
+
+function revertConflict() {
+  const root = mergeRepository();
+  stage(root, "src/app.ts", REVERT_BASE_APP);
+  commitStaged(root, "base with legacy console.log");
+  stage(root, "src/app.ts", REVERT_CLEANUP_APP);
+  commitStaged(root, "cleanup removes the console.log");
+  const cleanup = gitIn(root, ["rev-parse", "HEAD"]).stdout.trim();
+  stage(root, "src/app.ts", REVERT_TIP_APP);
+  commitStaged(root, "tip changes the adjacent line");
+  const reverted = gitIn(root, ["revert", cleanup]);
+  assert.equal(reverted.status, 1, "相邻行改动必须冲突停住");
+  // 现场核对:REVERT_HEAD(=被还原提交)存在,MERGE_HEAD 不存在
+  assert.equal(gitIn(root, ["rev-parse", "-q", "--verify", "REVERT_HEAD"]).stdout.trim(), cleanup);
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 1);
+  // 实测定案依据:恢复行只在 REVERT_HEAD^ 树里,REVERT_HEAD 树里没有
+  assert.equal(gitIn(root, ["show", "REVERT_HEAD^:src/app.ts"]).stdout, REVERT_BASE_APP);
+  assert.equal(gitIn(root, ["show", "REVERT_HEAD:src/app.ts"]).stdout, REVERT_CLEANUP_APP);
+  return { root, cleanup };
+}
+
+// 变基现场:base 自带一行两侧历史都有的 console.log;topic 改第 1 行与第 4 行,trunk
+// 改第 1 行 → 重放 topic 停在第 1 行冲突上。注意变基停住时 HEAD 已是 trunk 顶,解决
+// 内容必须与 HEAD 有差异(否则 diff --cached 为空,无可检文件)——解决内容取 trunk 的
+// 第 1 行 + topic 的第 4 行 + 保留既有 console.log,正是真实解决的混两侧形状
+const REBASE_BASE_APP = BASE_APP + 'console.log("legacy");\n';
+const REBASE_TOPIC_APP = REBASE_BASE_APP
+  .replace('label = "base"', 'label = "topic"')
+  .replace("done = true", 'done = "topic"');
+const REBASE_TRUNK_APP = REBASE_BASE_APP.replace('label = "base"', 'label = "trunk"');
+const REBASE_RESOLVED_APP = [
+  'export const label = "trunk";',
+  'export const note = "keep";',
+  "export const version = 1;",
+  'export const done = "topic";',
+  'console.log("legacy");',
+].join("\n") + "\n";
+
+function rebaseConflict() {
+  const root = mergeRepository();
+  const trunk = gitIn(root, ["symbolic-ref", "--short", "HEAD"]).stdout.trim();
+  stage(root, "src/app.ts", REBASE_BASE_APP);
+  commitStaged(root, "base");
+  execFileSync("git", ["checkout", "-q", "-b", "topic"], { cwd: root });
+  stage(root, "src/app.ts", REBASE_TOPIC_APP);
+  commitStaged(root, "topic side");
+  checkout(root, trunk);
+  stage(root, "src/app.ts", REBASE_TRUNK_APP);
+  commitStaged(root, "trunk side");
+  checkout(root, "topic");
+  const rebased = gitIn(root, ["rebase", trunk]);
+  assert.equal(rebased.status, 1, "两侧改同一行必须冲突停住");
+  // 现场核对:三种落提交状态文件全无(实测 rebase 只留 .git/rebase-merge 后端)
+  for (const probe of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD^"]) {
+    assert.equal(gitIn(root, ["rev-parse", "-q", "--verify", probe]).status, 1, probe);
+  }
+  return { root, trunk };
+}
+
+// 真实 --continue 收尾(GIT_EDITOR=true 防交互挂起),返回 spawnSync 结果
+function concludeWith(root, args) {
+  return spawnSync("git", args, { cwd: root, encoding: "utf8", env: { ...process.env, GIT_EDITOR: "true" } });
+}
+
+test("BUG-24 AC1: merge --continue reuses the BUG-21 two-side attribution (existing lines pass, new ones denied)", () => {
+  const { root } = conflictedMerge();
+  // 豁免路径:冲突解决保留 main 一侧带入的既有 console.log(MERGE_HEAD 树里就有)
+  const resolved = [
+    'export const label = "base";',
+    'export const note = "keep";',
+    "export const version = 1;",
+    'export const done = "resolved";',
+    'console.log("main debug");',
+  ].join("\n") + "\n";
+  stage(root, "src/app.ts", resolved);
+  assert.deepEqual(scanStagedContent(root, "git merge --continue"), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: "git merge --continue" }).allowed, true);
+  // 违规路径:解决时新写一行 debugger(两侧都没有),行号取暂存区行号
+  stage(root, "src/app.ts", resolved + "debugger;\n");
+  const violations = scanStagedContent(root, "git merge --continue");
+  assert.deepEqual(violations.map((entry) => entry.reason), ["src/app.ts:6 debugger 语句"]);
+  const verdict = evaluateDisciplineBash({ cwd: root, command: "git merge --continue" });
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, "src/app.ts:6 debugger 语句");
+  // 真实收尾:换回干净解决内容,git merge --continue 落双亲提交,MERGE_HEAD 消失
+  stage(root, "src/app.ts", resolved);
+  const continued = concludeWith(root, ["merge", "--continue"]);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.equal(gitIn(root, MERGE_HEAD_PROBE).status, 1);
+  assert.equal(gitIn(root, ["show", "-s", "--format=%P", "HEAD"]).stdout.trim().split(/\s+/).length, 2);
+});
+
+test("BUG-24 AC2: cherry-pick --continue exempts lines carried by the picked commit and denies new ones", () => {
+  const { root, picked } = cherryPickConflict();
+  // 豁免路径:整取被拣一侧(含其自带的 console.log 既有行,只在 CHERRY_PICK_HEAD 树里)
+  stage(root, "src/app.ts", PICKED_APP);
+  assert.equal(gitIn(root, ["show", ":src/app.ts"]).stdout, PICKED_APP);
+  assert.deepEqual(scanStagedContent(root, "git cherry-pick --continue"), []);
+  // 归属按仓库状态判定而非命令文本:同一现场用普通 git commit 收尾,豁免语义一致
+  assert.deepEqual(scanStagedContent(root, 'git commit -m "conclude the pick"'), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: "git cherry-pick --continue" }).allowed, true);
+  // 违规路径:解决时新写一行 debugger(两侧都没有)
+  stage(root, "src/app.ts", PICKED_APP + "debugger;\n");
+  const violations = scanStagedContent(root, "git cherry-pick --continue");
+  assert.deepEqual(violations.map((entry) => entry.reason), [`src/app.ts:${PICKED_APP.split("\n").length} debugger 语句`]);
+  const verdict = evaluateDisciplineBash({ cwd: root, command: "git cherry-pick --continue" });
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, `src/app.ts:${PICKED_APP.split("\n").length} debugger 语句`);
+  // 真实收尾:换回干净解决内容,git cherry-pick --continue 落单亲提交,CHERRY_PICK_HEAD 消失
+  stage(root, "src/app.ts", PICKED_APP);
+  const continued = concludeWith(root, ["cherry-pick", "--continue"]);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.equal(gitIn(root, ["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"]).status, 1);
+  assert.equal(gitIn(root, ["show", "-s", "--format=%P", "HEAD"]).stdout.trim().split(/\s+/).length, 1);
+});
+
+test("BUG-24 AC3: revert --continue exempts restored lines (other side is REVERT_HEAD^) and denies new ones", () => {
+  const { root } = revertConflict();
+  // 豁免路径:恢复行(console.log)在被还原提交的父版本树里 → 既有行放行;
+  // 若「另一侧」错取 REVERT_HEAD 本身,该行不在其树里,整批恢复行会被误拦(REQ-3 同类停等)
+  stage(root, "src/app.ts", REVERT_RESTORED_APP);
+  assert.deepEqual(scanStagedContent(root, "git revert --continue"), []);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: "git revert --continue" }).allowed, true);
+  // 违规路径:解决时新写一行 debugger(两侧都没有)
+  stage(root, "src/app.ts", REVERT_RESTORED_APP + "debugger;\n");
+  const violations = scanStagedContent(root, "git revert --continue");
+  assert.deepEqual(violations.map((entry) => entry.reason), [`src/app.ts:${REVERT_RESTORED_APP.split("\n").length} debugger 语句`]);
+  const verdict = evaluateDisciplineBash({ cwd: root, command: "git revert --continue" });
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, `src/app.ts:${REVERT_RESTORED_APP.split("\n").length} debugger 语句`);
+  // 真实收尾:换回干净恢复内容,git revert --continue 落单亲提交,REVERT_HEAD 消失
+  stage(root, "src/app.ts", REVERT_RESTORED_APP);
+  const continued = concludeWith(root, ["revert", "--continue"]);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.equal(gitIn(root, ["rev-parse", "-q", "--verify", "REVERT_HEAD"]).status, 1);
+  assert.equal(gitIn(root, ["show", "-s", "--format=%P", "HEAD"]).stdout.trim().split(/\s+/).length, 1);
+});
+
+test("BUG-24 AC4: rebase --continue keeps the whole-file scan — a line both sides already have is still denied", () => {
+  const { root, trunk } = rebaseConflict();
+  // 整扫对照:解决内容混两侧(其 console.log 两侧历史都有)——merge/cherry-pick 状态下
+  // 这样的既有行会被豁免,变基现场无状态文件,整文件扫描照报
+  stage(root, "src/app.ts", REBASE_RESOLVED_APP);
+  const legacyLine = REBASE_RESOLVED_APP.split("\n").indexOf('console.log("legacy");') + 1;
+  const violations = scanStagedContent(root, "git rebase --continue");
+  assert.deepEqual(violations.map((entry) => entry.reason), [`src/app.ts:${legacyLine} console.log 调试输出`]);
+  assert.equal(evaluateDisciplineBash({ cwd: root, command: "git rebase --continue" }).allowed, false);
+  // 干净解决内容(与 HEAD 有差异):放行并真实收尾,rebase 完成,重放提交的单亲是 trunk 顶
+  const clean = REBASE_RESOLVED_APP.replace('console.log("legacy");\n', "");
+  stage(root, "src/app.ts", clean);
+  assert.deepEqual(scanStagedContent(root, "git rebase --continue"), []);
+  const continued = concludeWith(root, ["rebase", "--continue"]);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.equal(gitIn(root, ["show", "-s", "--format=%P", "HEAD"]).stdout.trim(), gitIn(root, ["rev-parse", trunk]).stdout.trim());
+});
+
+test("BUG-24 AC5: --continue conclude forms fire the scan while plain forms stay inert", () => {
+  const root = plainRepository();
+  try {
+    stage(root, "src/noisy.ts", 'console.log("dirty");\n');
+    // 触发:四种 --continue(含引号包裹与旗标乱序写法)在无进行中状态时按整文件扫描报出暂存违规
+    for (const command of [
+      "git merge --continue",
+      "git cherry-pick --continue",
+      "git revert --continue",
+      "git rebase --continue",
+      'git merge "--continue"',
+      "git merge --no-edit --continue",
+    ]) {
+      const violations = scanStagedContent(root, command);
+      assert.ok(Array.isArray(violations) && violations.length > 0, command);
+      assert.equal(evaluateDisciplineBash({ cwd: root, command }).allowed, false, command);
+      assert.match(evaluateDisciplineBash({ cwd: root, command }).reason, /src\/noisy\.ts:1/, command);
+    }
+    // 不触发:不含 --continue 的普通形态与无关命令(引号外的 --continue 字样也不在就不触发)
+    for (const command of [
+      "git merge",
+      "git merge --abort",
+      "git merge trunk",
+      "git cherry-pick trunk",
+      "git revert HEAD",
+      "git rebase",
+      "git rebase --abort",
+      "git rebase -i HEAD~3",
+      "git rebase --skip",
+      "git pull --rebase",
+      "npm run build",
+    ]) {
+      assert.equal(scanStagedContent(root, command), null, command);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("BUG-24 impl: cherry-pick side lookups are HEAD and the resolved CHERRY_PICK_HEAD", () => {
+  const { root, picked } = cherryPickConflict();
+  // 暂存内容有候选行(console.log)才取父版本;query 一次 HEAD、一次被拣提交号
+  stage(root, "src/app.ts", PICKED_APP);
+  let violations;
+  const calls = gitCallsDuring(() => { violations = scanStagedContent(root, "git cherry-pick --continue"); });
+  assert.deepEqual(violations, []);
+  assert.deepEqual(calls.filter(isParentLookup), [
+    ["show", "HEAD:src/app.ts"],
+    ["show", `${picked}:src/app.ts`],
+  ]);
+});
+
+test("BUG-24 impl: revert side lookups are HEAD and the resolved REVERT_HEAD parent", () => {
+  const { root } = revertConflict();
+  stage(root, "src/app.ts", REVERT_RESTORED_APP);
+  let violations;
+  const calls = gitCallsDuring(() => { violations = scanStagedContent(root, "git revert --continue"); });
+  assert.deepEqual(violations, []);
+  const revertParent = gitIn(root, ["rev-parse", "-q", "--verify", "REVERT_HEAD^"]).stdout.trim();
+  assert.deepEqual(calls.filter(isParentLookup), [
+    ["show", "HEAD:src/app.ts"],
+    ["show", `${revertParent}:src/app.ts`],
+  ]);
 });
