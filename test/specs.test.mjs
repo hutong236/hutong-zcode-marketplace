@@ -170,7 +170,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-25", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
@@ -186,8 +186,9 @@ test("dogfood specs in this repository pass their own validator", () => {
   // BUG-21 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——合并提交只检查
   // 两侧父版本都没有的行);
   // BUG-23 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——.mjs 刻意不在
-  // 检测面的数据定案,原七个场景逐字保留+新增一个场景,行为零改动)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"] };
+  // 检测面的数据定案,原七个场景逐字保留+新增一个场景,行为零改动);
+  // BUG-25 的 delta:lifecycle 一个 MODIFIED 组(派发断点与定时器 + 额度暂停)
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-25": ["MODIFIED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -411,5 +412,34 @@ test("dogfood specs in this repository pass their own validator", () => {
     "合并提交不误拦既有行",
     "合并冲突解决时新写入的违规行仍拦",
     ".mjs 暂存内容不在检测面",
+  ]);
+  // BUG-25 的 delta:lifecycle 一个 MODIFIED 组(派发断点与定时器 + 额度暂停——
+  // 工单终态后断点收口 + 定时器命令 closed 自杀)
+  const bug25 = validateSpecFile(
+    `openspec/changes/archive/BUG-25/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "BUG-25", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(bug25.groups.flatMap((group) => group.requirements), [
+    "派发断点与定时器",
+    "额度暂停",
+  ]);
+  // BUG-25 主规格合并落位:派发断点与定时器八 scenario(原五个逐字保留,先写断点
+  // 再返回定时器补 closed 例外,新增终态收口/收口失败/定时器自杀三个),额度暂停
+  // 两 scenario 逐字保留,需求仍 13 条
+  const dispatchCheckpointRequirement = lifecycle.requirements.find((requirement) => requirement.name === "派发断点与定时器");
+  assert.deepEqual(dispatchCheckpointRequirement.scenarios, [
+    "先写断点再返回定时器",
+    "定时器命令零误拒",
+    "同窗口复用",
+    "派发正常结束只更新断点",
+    "被打断的派发可识别",
+    "终态转换收口断点",
+    "收口失败不阻断转换",
+    "终态后定时器提前自杀",
+  ]);
+  const pauseRequirement = lifecycle.requirements.find((requirement) => requirement.name === "额度暂停");
+  assert.deepEqual(pauseRequirement.scenarios, [
+    "剩余低于阈值暂停",
+    "阈值可配",
   ]);
 });

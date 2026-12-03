@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { applyEvent, createWorkItem, nextLocalWorkItemNumber, validateWorkItem, validateWorkItemInput } from "../scripts/lib/state-machine.mjs";
+import { applyEvent, createWorkItem, isTerminalState, nextLocalWorkItemNumber, validateWorkItem, validateWorkItemInput } from "../scripts/lib/state-machine.mjs";
 import { findControlRoot, getItem, initializeRepositoryState, putItem, readStore } from "../scripts/lib/state-store.mjs";
 import {
   createIssue,
@@ -19,6 +19,7 @@ import { writeProjection } from "../scripts/lib/projection.mjs";
 import { DEFAULT_PR_CHECK, verifyPullRequestChecks } from "../scripts/lib/pr-checks.mjs";
 import { CAPABILITY_SPEC_FILE, isCapabilitySpecPath, SPECS_DIR, validateSpecFile } from "../scripts/lib/specs.mjs";
 import { quotaResume } from "../scripts/lib/quota-resume.mjs";
+import { closeTerminalCheckpoint } from "../scripts/lib/quota-resume-store.mjs";
 
 const objectSchema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const text = { type: "string", minLength: 1 };
@@ -334,7 +335,13 @@ export function callTool(name, args = {}, context = {}) {
     }
     const item = getItem(root, args.id);
     const next = applyEvent(item, args.event, { actor: args.actor, evidence: args.evidence, patch: args.patch ?? {}, to: args.to });
-    return persist(root, next, { sync: args.sync !== false, repository: args.repository });
+    const result = persist(root, next, { sync: args.sync !== false, repository: args.repository });
+    // BUG-25:终态事件落账成功后,顺手把该单额度断点收口为 closed(形状与 on_wake
+    // 终态分支一致),让在役定时器提前退出,不再空跑到额度重置 + 宽限、无效唤醒一次会话。
+    // 放在 persist 之后:转换完全落库才收口。closeTerminalCheckpoint 契约绝不抛错——
+    // 断点缺失/已 closed 静默跳过,其余失败降级为审计事件,转换结果不受影响
+    if (isTerminalState(next.status)) closeTerminalCheckpoint(root, args.id);
+    return result;
   }
 
   if (name === "hulane_status") {

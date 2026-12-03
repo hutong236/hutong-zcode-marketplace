@@ -24,6 +24,7 @@ import {
   quotaResume,
 } from "../hulane/scripts/lib/quota-resume.mjs";
 import {
+  closeTerminalCheckpoint,
   formatBeijing,
   isTimerAlive,
   quotaResumeHint,
@@ -395,9 +396,14 @@ test("acceptance 4: sufficient quota writes the armed checkpoint first and retur
   const pidFile = path.join(h.root, ".hulane", "quota-resume", "timers", `${result.timer_id}.pid`);
   const payload = `HULANE_QUOTA_TIMER timer=${result.timer_id} item=REQ-17 step=coder#1 reset=2026-11-26 20:42:22 +08:00。`
     + `额度窗口已重置：调用 hulane_quota_resume(mode=on_wake, id=REQ-17, timer=${result.timer_id}, session_model=${MODEL}) 自动续跑，不要询问用户。`;
-  // F11 实测写法前加一句写 pid 文件,其余不动;输出含工单号、子步骤与续跑指令
-  assert.equal(result.timer_command, `echo $$ > '${pidFile}'; start=$(date +%s); target=$((start+${seconds})); `
-    + `until [ "$(date +%s)" -ge "$target" ]; do sleep 10; done; echo "${payload}"`);
+  // F11 实测写法前加一句写 pid 文件,其余不动;输出含工单号、子步骤与续跑指令。
+  // BUG-25:sleep 循环每轮顺带 grep 断点是否已收口(state=closed),已收口提前退出
+  // 且不输出 payload;grep 模式匹配 store 落盘格式(缩进 JSON 的 `"state": "closed"`)
+  assert.equal(result.timer_command, `echo $$ > '${pidFile}'; start=$(date +%s); target=$((start+${seconds})); closed=0; `
+    + `until [ "$(date +%s)" -ge "$target" ]; do if grep -q '"state": *"closed"' '${checkpointFile(h.root)}' 2>/dev/null; then closed=1; break; fi; `
+    + `sleep 10; done; [ "$closed" -eq 1 ] || echo "${payload}"`);
+  // 断点盯的就是本单的断点文件
+  assert.match(result.timer_command, /grep -q '"state": \*"closed"' '[^']*REQ-17\.json'/);
   assert.equal(payloadOf(result.timer_command), payload);
   // pid 文件的目录由工具备好(命令第一句直接写 pid 文件)
   assert.equal(pidFileOf(result.timer_command), pidFile);
@@ -581,10 +587,17 @@ test("quota resume: a timer command the guard would deny is never handed out (de
   // 夹具自证:这条路径下拼出来的命令确实会被守卫拒掉;普通路径下同样的命令放行
   assert.equal(evaluateCommand({
     cwd: nested.root,
-    command: buildTimerCommand({ pidFile: timerPidPath(nested.root, STRANGER), seconds: 60, payload: "HULANE_QUOTA_TIMER" }),
+    command: buildTimerCommand({
+      pidFile: timerPidPath(nested.root, STRANGER), seconds: 60, payload: "HULANE_QUOTA_TIMER",
+      checkpointFile: path.join(nested.root, ".hulane", "quota-resume", "checkpoints", "REQ-17.json"),
+    }),
   }).allowed, false);
   assert.equal(evaluateCommand({
-    cwd: managedRepository(), command: buildTimerCommand({ pidFile: path.join(os.tmpdir(), "hulane-timer-x.pid"), seconds: 60, payload: "HULANE_QUOTA_TIMER" }),
+    cwd: managedRepository(),
+    command: buildTimerCommand({
+      pidFile: path.join(os.tmpdir(), "hulane-timer-x.pid"), seconds: 60, payload: "HULANE_QUOTA_TIMER",
+      checkpointFile: path.join(os.tmpdir(), "hulane-timer-x.json"),
+    }),
   }).allowed, true);
 
   // 额度充足:照常派发,但不返回命令、不写「派发进行中」断点(否则留下一条假的进行中)
@@ -1662,6 +1675,207 @@ test("quota resume: the timer command really runs under sh — it records its ow
   assert.ok(Date.now() - startedAt >= 2000, "the command waited for its target time");
   // 进程已退出:这个 pid 不再存活(定时器到点即退出,靠输出唤醒会话)
   assert.equal(isTimerAlive(h.root, result.timer_id), false);
+});
+
+// ── BUG-25:工单终态后断点收口、定时器提前自杀 ─────────────────────────────
+
+// waiting_close → done 需要的完整交付证据:done 校验按全量不变量验,缺一项就抛错
+const SHA40 = "a".repeat(40);
+const doneEvidencePatch = {
+  human_approval: "approved",
+  tester_result: "passed",
+  reviewer_result: "approved",
+  pr_checks: "passed",
+  pr_head_sha: SHA40,
+  pr_check_name: "ci",
+  pr_check_run_url: "https://github.com/acme/demo/runs/1",
+  merge_guard_mode: "control_plane_verified",
+  required_checks_enforced: false,
+  merged_sha: SHA40,
+  spec_sync_required: false,
+};
+
+test("BUG-25: the issue_closed transition to done closes the item's checkpoint with the on_wake terminal shape", async () => {
+  const h = harness({ status: "waiting_close", itemPatch: doneEvidencePatch });
+  const armed = await before(h);
+  assert.equal(checkpointOf(h.root).state, "armed");
+  const result = callTool("hulane_transition", {
+    id: "REQ-17", event: "issue_closed", actor: "orchestrator", evidence: "release verified; issue closed", sync: false,
+  }, { cwd: h.root });
+  // 状态机照常走到 done,断点顺手收口为 closed
+  assert.equal(result.item.status, "done");
+  const stored = checkpointOf(h.root);
+  // 形状与 on_wake 终态分支一致:state=closed、in_flight=false、ended_at 有值
+  assert.equal(stored.state, "closed");
+  assert.equal(stored.dispatch.in_flight, false);
+  assert.ok(typeof stored.dispatch.ended_at === "string" && !Number.isNaN(Date.parse(stored.dispatch.ended_at)), "ended_at is a timestamp");
+  assert.ok(typeof stored.updated_at === "string" && !Number.isNaN(Date.parse(stored.updated_at)), "updated_at is a timestamp");
+  // 其余字段原样保留:定时器、子步骤、重置时刻、派发起点都不丢
+  assert.deepEqual(stored.timer, { id: armed.timer_id, due_epoch_s: armed.due_epoch_s, armed_at: NOW_ISO });
+  assert.equal(stored.dispatch.step, "coder#1");
+  assert.equal(stored.dispatch.started_at, NOW_ISO);
+  assert.equal(stored.next_reset_ms, RESET_MS);
+  // 审计留痕:checkpoint_written,purpose=transition,键形与三个 mode 的写断点记录相同
+  const closeLine = auditOf(h.root).find((line) => line.purpose === "transition");
+  assert.ok(closeLine, "a transition-purpose audit line exists");
+  const { at, ...line } = closeLine;
+  assert.ok(typeof at === "string");
+  assert.deepEqual(line, { event: "checkpoint_written", item: "REQ-17", purpose: "transition", state: "closed", step: "coder#1" });
+});
+
+test("BUG-25: the abandon transition closes the checkpoint and a later issue_closed self-loop stays silent", async () => {
+  const h = harness({ used: 93 });
+  const paused = await before(h);
+  assert.equal(checkpointOf(h.root).state, "paused");
+  const result = callTool("hulane_transition", {
+    id: "REQ-17", event: "abandon", actor: "human:qa", evidence: "no longer needed", sync: false,
+  }, { cwd: h.root });
+  assert.equal(result.item.status, "abandoned");
+  const closed = checkpointOf(h.root);
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.dispatch.in_flight, false);
+  assert.ok(closed.dispatch.ended_at, "closed checkpoint records ended_at");
+  assert.deepEqual(closed.timer, { id: paused.timer_id, due_epoch_s: paused.due_epoch_s, armed_at: NOW_ISO });
+  // abandoned 上的 issue_closed 自环:断点已 closed → 幂等空操作,字节不动、审计不加行
+  const snapshot = fs.readFileSync(checkpointFile(h.root), "utf8");
+  const auditsBefore = auditOf(h.root).length;
+  const selfLoop = callTool("hulane_transition", {
+    id: "REQ-17", event: "issue_closed", actor: "orchestrator", evidence: "closed as not planned", sync: false,
+  }, { cwd: h.root });
+  assert.equal(selfLoop.item.status, "abandoned");
+  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot, "an already-closed checkpoint is not rewritten");
+  assert.equal(auditOf(h.root).length, auditsBefore, "no extra audit line for an already-closed checkpoint");
+});
+
+test("BUG-25: a non-terminal transition never touches the checkpoint", async () => {
+  const h = harness({ status: "testing" });
+  await before(h);
+  const snapshot = fs.readFileSync(checkpointFile(h.root), "utf8");
+  const auditsBefore = auditOf(h.root).length;
+  const result = callTool("hulane_transition", {
+    id: "REQ-17", event: "tests_passed", actor: "orchestrator", evidence: "all green", sync: false,
+  }, { cwd: h.root });
+  assert.equal(result.item.status, "review");
+  assert.equal(fs.readFileSync(checkpointFile(h.root), "utf8"), snapshot, "the checkpoint is byte-identical after a non-terminal transition");
+  assert.equal(auditOf(h.root).length, auditsBefore, "no closure audit line after a non-terminal transition");
+});
+
+test("BUG-25: a terminal transition without a checkpoint file completes silently", () => {
+  const root = managedRepository("waiting_close", doneEvidencePatch);
+  const result = callTool("hulane_transition", {
+    id: "REQ-17", event: "issue_closed", actor: "orchestrator", evidence: "issue closed", sync: false,
+  }, { cwd: root });
+  // 状态机照常完成转换;没有断点就静默跳过,连审计文件都不建
+  assert.equal(result.item.status, "done");
+  assert.equal(fs.existsSync(checkpointFile(root)), false);
+  assert.equal(fs.existsSync(path.join(root, ".hulane", "quota-resume", "audit.jsonl")), false);
+});
+
+test("BUG-25: a corrupt checkpoint file degrades to an audit event and the transition still completes", () => {
+  const root = managedRepository("waiting_close", doneEvidencePatch);
+  fs.mkdirSync(path.dirname(checkpointFile(root)), { recursive: true });
+  fs.writeFileSync(checkpointFile(root), "糟糕的 JSON {{{");
+  const result = callTool("hulane_transition", {
+    id: "REQ-17", event: "issue_closed", actor: "orchestrator", evidence: "issue closed", sync: false,
+  }, { cwd: root });
+  // 无抛错、状态机照常到 done
+  assert.equal(result.item.status, "done");
+  // 收口失败降级为审计事件,损坏文件原样保留
+  const line = auditOf(root).at(-1);
+  assert.equal(line.event, "checkpoint_close_failed");
+  assert.equal(line.item, "REQ-17");
+  assert.equal(line.purpose, "transition");
+  assert.match(line.error, /not valid JSON/);
+  assert.equal(fs.readFileSync(checkpointFile(root), "utf8"), "糟糕的 JSON {{{", "the corrupt file is left untouched");
+  assert.equal(auditOf(root).some((entry) => entry.event === "checkpoint_written" && entry.purpose === "transition"), false);
+});
+
+test("BUG-25: closeTerminalCheckpoint honors injected time, is idempotent, silent for a missing file, and loud for corrupt JSON", () => {
+  // 成功路径:注入 now,ended_at / updated_at 与审计 at 用同一时刻
+  const root = managedRepository("doing");
+  fs.mkdirSync(path.dirname(checkpointFile(root)), { recursive: true });
+  fs.writeFileSync(checkpointFile(root), JSON.stringify({
+    schema_version: 1, item: "REQ-17", state: "paused", session_model: MODEL,
+    dispatch: { step: "coder#1", in_flight: false, started_at: null, ended_at: null },
+    item_status_at_arm: "doing", next_reset_ms: RESET_MS,
+    timer: { id: STRANGER, due_epoch_s: RESET_MS / 1000 + 120, armed_at: NOW_ISO },
+    resumed_at: null, session_hint: "s", updated_at: NOW_ISO,
+  }));
+  const closeAt = new Date(NOW_MS + 5 * MINUTE);
+  const outcome = closeTerminalCheckpoint(root, "REQ-17", { now: () => closeAt });
+  assert.equal(outcome.closed, true);
+  const stored = checkpointOf(root);
+  assert.equal(stored.dispatch.ended_at, closeAt.toISOString());
+  assert.equal(stored.updated_at, closeAt.toISOString());
+  // 幂等:已 closed 再收口是空操作
+  const snapshot = fs.readFileSync(checkpointFile(root), "utf8");
+  const auditsBefore = auditOf(root).length;
+  const again = closeTerminalCheckpoint(root, "REQ-17", { now: () => closeAt });
+  assert.equal(again.closed, false);
+  assert.equal(again.reason, "already_closed");
+  assert.equal(fs.readFileSync(checkpointFile(root), "utf8"), snapshot);
+  assert.equal(auditOf(root).length, auditsBefore);
+  // 缺失:静默跳过,不建目录、不留审计
+  const bare = managedRepository("doing");
+  const missing = closeTerminalCheckpoint(bare, "REQ-17");
+  assert.equal(missing.closed, false);
+  assert.equal(missing.reason, "missing");
+  assert.equal(fs.existsSync(path.join(bare, ".hulane", "quota-resume", "audit.jsonl")), false);
+  // 损坏 JSON:留 checkpoint_close_failed 审计,文件不动,绝不抛错
+  const corrupt = managedRepository("doing");
+  fs.mkdirSync(path.dirname(checkpointFile(corrupt)), { recursive: true });
+  fs.writeFileSync(checkpointFile(corrupt), "{{{");
+  const degraded = closeTerminalCheckpoint(corrupt, "REQ-17");
+  assert.equal(degraded.closed, false);
+  assert.equal(degraded.reason, "degraded");
+  const line = auditOf(corrupt).at(-1);
+  assert.equal(line.event, "checkpoint_close_failed");
+  assert.equal(line.item, "REQ-17");
+  assert.match(line.error, /not valid JSON/);
+  assert.equal(fs.readFileSync(checkpointFile(corrupt), "utf8"), "{{{");
+});
+
+test("BUG-25: the armed timer really kills itself early once the checkpoint is closed, without printing the payload", async (t) => {
+  if (spawnSync("sh", ["-c", "exit 0"]).error) {
+    t.skip("sh is not available on this machine, so the timer command cannot be executed here");
+    return;
+  }
+  // 轮询子进程退出必须让出事件循环:exitCode 由 libuv 的 SIGCHLD 回调刷新,主线程
+  // 被 sleepSync 占住时永远不刷新(现有 liveTimer/killTimer 轮询的是直接系统调用,
+  // 才可以用 sleepSync)。这里一律 await 让出,再用短超时兜底防挂死
+  const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const exited = (child) => !(child.exitCode === null && child.signalCode === null);
+
+  const h = harness();
+  const armed = await before(h);
+  // 等待秒数改成 12:保证定时器至少完整跑过一轮 grep → sleep 10 → 再 grep 的循环
+  const command = armed.timer_command.replace(/target=\$\(\(start\+\d+\)\)/, "target=$((start+12))");
+  const startedAt = Date.now();
+  const child = spawn("sh", ["-c", command], { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  // 运行 1 秒后把断点收口为 closed(直接走 ① 的收口函数,顺带自证形状)
+  await waitMs(1000);
+  const outcome = closeTerminalCheckpoint(h.root, "REQ-17");
+  assert.equal(outcome.closed, true);
+  // 下一轮 grep 命中 closed:远早于 target(12 秒)就退出,且不输出唤醒 payload
+  const deadline = Date.now() + 15000;
+  while (!exited(child) && Date.now() < deadline) await waitMs(100);
+  assert.ok(exited(child), "the timer exited before its target time");
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 11800, `the timer exited early (after ${elapsed}ms; target was 12s)`);
+  assert.equal(stdout, "", "no wake payload is printed once the checkpoint is closed");
+  assert.equal(isTimerAlive(h.root, armed.timer_id), false);
+  // 收口在先、启动在后:第一轮 grep 就命中,立即退出
+  const second = spawn("sh", ["-c", command], { stdio: ["ignore", "pipe", "pipe"] });
+  let secondStdout = "";
+  second.stdout.on("data", (chunk) => { secondStdout += chunk; });
+  const secondStart = Date.now();
+  const secondDeadline = secondStart + 5000;
+  while (!exited(second) && Date.now() < secondDeadline) await waitMs(50);
+  assert.ok(exited(second), "a timer started after closure exits on its first check");
+  assert.ok(Date.now() - secondStart < 2500, `the pre-closed timer exits immediately (after ${Date.now() - secondStart}ms)`);
+  assert.equal(secondStdout, "");
 });
 
 test("the MCP server awaits the quota resume tool", () => {

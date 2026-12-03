@@ -218,6 +218,63 @@ export function formatBeijing(ms) {
     + `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())} +08:00`;
 }
 
+// BUG-25 终态收口:hulane_transition 落终态事件(issue_closed / abandon)成功后,把该单
+// 断点顺手置 closed——否则在役定时器会空跑到额度重置 + 宽限、把会话无效唤醒一次,最后
+// 才由 on_wake 终态分支 noop 收口。形状与 on_wake 终态分支一致(state=closed、
+// dispatch.in_flight=false、ended_at 有值,其余字段原样保留),审计沿用 checkpoint_written
+// (purpose=transition,键形与三个 mode 写断点的那条相同)。
+// 本函数绝不抛错、绝不阻断状态机转换:
+//   · 断点文件不存在 → 静默跳过(大多数工单根本没有断点,也不留审计痕迹);
+//   · 断点已 closed → 静默跳过(abandoned 上的 issue_closed 自环等重复收口是幂等空操作);
+//   · 其余失败(损坏 JSON、IO 错误、工单号非法)→ 降级为一条 checkpoint_close_failed 审计。
+// 时刻由 now 注入;closed 断点落盘后,②的定时器 sleep 循环每轮 grep 到 closed 即提前退出。
+export function closeTerminalCheckpoint(root, id, { now = () => new Date() } = {}) {
+  try {
+    const file = checkpointPath(root, id);
+    const parsed = readJsonFile(file);
+    if (parsed === null) {
+      // store 容错口径:缺失与损坏 JSON 都「当作不存在」。文件确实不在 → 静默;
+      // 文件在但内容不可解析 → 旁路文件出过错,值得留一条审计
+      try {
+        fs.statSync(file);
+      } catch (error) {
+        if (error && error.code === "ENOENT") return { closed: false, reason: "missing" };
+        throw error;
+      }
+      throw new Error("checkpoint file exists but is not valid JSON");
+    }
+    const existing = normalizeCheckpoint(parsed, id);
+    if (!existing) throw new Error("checkpoint file has no recognizable checkpoint object");
+    if (existing.state === "closed") return { closed: false, reason: "already_closed" };
+    const timestamp = now().toISOString();
+    const closed = {
+      ...existing,
+      state: "closed",
+      dispatch: { ...existing.dispatch, in_flight: false, ended_at: timestamp },
+      updated_at: timestamp,
+    };
+    const written = writeCheckpoint(root, closed);
+    appendAudit(root, {
+      at: timestamp,
+      event: "checkpoint_written",
+      item: existing.item,
+      purpose: "transition",
+      state: closed.state,
+      step: closed.dispatch.step,
+    });
+    return { closed: true, file: written };
+  } catch (error) {
+    appendAudit(root, {
+      at: now().toISOString(),
+      event: "checkpoint_close_failed",
+      item: id,
+      purpose: "transition",
+      error: String(error?.message ?? error),
+    });
+    return { closed: false, reason: "degraded", error: String(error?.message ?? error) };
+  }
+}
+
 // 钩子共用的摘要函数:扫描在办断点并拼出一段提示,没有在办断点返回 null。
 // 三条分支按序判定(BUG-19 去锁后的三态;BUG-20 起 ① 按断点状态分流):
 //   ① 定时器进程存活且未到 next_reset_ms + 宽限 → 都不给续跑指令,但按断点状态分两种说法:
