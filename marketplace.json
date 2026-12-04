@@ -20,7 +20,7 @@
       "name": "invoice-expense-report",
       "source": "./invoice-expense-report",
       "description": "发票报销整理：从 PDF 发票（高铁票、机票、滴滴、酒店）还原行程链、核对完整性、确认补贴天数，并生成报销统计 Excel。",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "category": "productivity",
       "displayName": "Invoice Expense Report",
       "displayName_i18n": {
