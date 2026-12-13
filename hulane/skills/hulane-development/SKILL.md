@@ -79,7 +79,8 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
    optional: pass the previously issued timer id only to correlate with its
    wake-up. Relay the first result field
    (the key-read notice) to the user. On "pause" do not dispatch: tell the user when
-   the quota resets and end the turn. On "proceed" with timer_action "arm", start
+   the quota resets, arm `hulane_watchdog(id, kind="quota_pause")` (see "Hulane
+   watchdog"), and end the turn. On "proceed" with timer_action "arm", start
    timer_command as ONE background Bash task from the main session — never from a
    subagent — before dispatching; if it does not start, do not dispatch. With
    timer_action "reuse" do not start the timer again: the one already running covers
@@ -89,6 +90,10 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
 2. When the dispatch returns, call hulane_quota_resume(mode="dispatch_done", id) —
    the timer argument is optional. Never cancel or kill the timer: a background
    task exit wakes the session, and a wake-up before the quota reset fails by design.
+   Whenever a dispatch's completion notification will be awaited across a turn end,
+   arm `hulane_watchdog(id, kind="dispatch")` in that same turn (see "Hulane
+   watchdog"); once the completion notification arrives and dispatch_done settles
+   the checkpoint, the watchdog resolves itself silently — clean it up when convenient.
 3. When a background task output starting with HULANE_QUOTA_TIMER arrives, call
    hulane_quota_resume(mode="on_wake", id, timer, session_model) without asking the user.
    "noop" or "stale": end the turn in one line. "pause": arm the returned command when
@@ -110,6 +115,59 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
    says an item is already handled by a timer or is being resumed, never resume it by
    hand with /hulane_resume; take over by hand only once the timer is gone.
 
+## Hulane watchdog (waiting-state wake-source watchdog)
+
+The orchestrator's passive waits depend on wake sources (the quota timer, a background
+CI watch, a dispatch completion notice). When a wake source dies or hangs, the wait
+is silent forever — the resume hooks only fire when the user speaks again. Before
+ending any turn that enters such a wait, arm the waiting-state watchdog with
+`hulane_watchdog` (it never blocks the pipeline: a watchdog that cannot be armed or
+that returns none simply degrades to the pre-existing wait).
+
+### Arming matrix — before ending a turn into a passive wait
+
+| The turn ends waiting for | Call in the same turn |
+| --- | --- |
+| quota pause (hulane_quota_resume decision "pause") | `hulane_watchdog(id, kind="quota_pause")` |
+| a dispatched subagent to return | `hulane_watchdog(id, kind="dispatch")` |
+| a background `gh run watch` CI watch (steps 9/13, or any re-armed watch) | `hulane_watchdog(id, kind="ci", ci_run_id=<run-id>)` — pass `ci_repository` when known |
+
+- `watchdog_action "arm"`: start the returned `watchdog_command` as ONE background
+  Bash task from the main session — never from a subagent — then end the turn. The
+  command was already checked by both guards; `degraded=watchdog_command_rejected`
+  means the command is not returned and no watchdog starts: continue waiting as
+  before and tell the user once.
+- `watchdog_action "reuse"`: a live same-kind watchdog already covers this wait —
+  start nothing.
+- `watchdog_action "none"`: preconditions not met or the watchdog is disabled —
+  continue the normal flow; when the reason is not an expected resolution, tell the
+  user once that the wait runs without watchdog coverage.
+
+### Wake-up matrix — a background task output starting with HULANE_WATCHDOG
+
+Always re-verify current facts first (checkpoint, `hulane_status`, `gh run list`):
+a marker arriving after its wait already resolved, or a watchdog task exiting with
+no marker, is "verify, then end the turn in one line" — no redispatch, no timer, no
+transition. Every late notification from a still-hanging background watch gets the
+same re-verification before any action.
+
+| reason | Action after re-verification |
+| --- | --- |
+| timer_dead / timer_overdue | Do not ask the user: call `hulane_quota_resume(mode="on_wake", id, timer=<the checkpoint's current timer id, omitting timer when the marker shows timer=none>, session_model)` — same semantics as a HULANE_QUOTA_TIMER wake-up. Insufficient quota re-arms the timer; human gates still stop. |
+| dispatch_ttl | Two pieces of evidence from the recorded worktree first: recent file changes (`find <worktree> -mmin -10`) plus `git status` / `git diff`. Fresh activity → do NOT redispatch: call `hulane_watchdog(id, kind="dispatch", extend=true)` to renew the watchdog and keep waiting — at most 2 automatic renewals per dispatch; past that stop auto-renewing and report to the user. Long-stalled → run the single-writer verification first, then redispatch and tell the agent the previous dispatch may not have died and the worktree may hold half-finished work. |
+| ci_concluded / ci_ttl / watchdog_max_runtime | Re-verify the run with `gh run list` first, then continue the existing pr_checking/building path (hulane_verify_pr_checks / Build Checker dispatch / the checks_failed retreat) — never flow a transition from the marker alone. |
+
+After a wait resolves, clean up its watchdog background task when convenient — a
+leaked watchdog's worst outcome is one no-op wake-up.
+
+### Capability boundary
+
+The watchdog only detects and wakes: it never re-dispatches subagents and never
+replaces a guard or state-machine decision (no token, no key, no quota API call, and
+it never rewrites `state.json` or checkpoints). A watchdog dying together with the
+watched wait (for example a whole-machine restart) is covered by the existing
+SessionStart / UserPromptSubmit hint layer — no new layer is added for that.
+
 ## After explicit approval
 
 1. Verify Issue remains open and reconcile remote/local state.
@@ -120,11 +178,11 @@ Whenever GitHub becomes reachable — any point after open, and it MUST happen b
 6. Tester failure caused by implementation or Reviewer changes_requested -> Coder, then re-dispatch both in parallel; the stale sibling result is discarded. On the copy-level fast lane the orchestrator applies the fix itself and re-dispatches the single merged validator; the stale result is discarded and the rework limit stays 3. Every rework dispatch repeats the quota pre-check (the Coder dispatch and the Tester+Reviewer round, each with its own before_dispatch and dispatch_done); see "GLM quota pre-check and timer resume".
 7. Only when Tester passed AND Reviewer approved -> Primary Agent commits only related changes, calls `hulane_authorize(git-push)`, and performs one authorized push.
 8. Create PR with `gh pr create`; body uses `Refs #<issue>`, never `Closes`/`Fixes`.
-9. Call `hulane_verify_pr_checks`. It verifies the exact PR Head SHA and successful `Hulane PR Checks / verify`. Public repositories require GitHub-side enforcement. A private repository without paid branch protection records `control_plane_verified` instead; missing or non-successful checks always block. While the check run is still in progress, wait asynchronously exactly like a tag build: start one background `gh run watch <run-id> --exit-status --interval 30` Bash task — never a blocking call or repeated polling turns — tell the user the checks are running, and end the turn; the completion notification continues with `hulane_verify_pr_checks` and the merge gate. A later resume or `hulane_status` that finds the item `pr_checking` first runs one `gh run list` query for the PR branch: a concluded run goes straight to verification, a still-running one re-arms the background watch. A red run surfacing after the merge gate follows the retreat rule instead of any block→resume workaround: while an item sits in `merging` or `waiting_human_merge` and a red run is found on the PR branch with the PR not actually merged yet, record `hulane_transition(checks_failed)` with evidence citing the red run URL — the item returns to `doing` for a Coder redispatch and consumes one rework round as usual. Flaky red runs prefer a rerun first: a rerun that turns green goes through the `hulane_verify_pr_checks` self-loop re-pin instead of the retreat. A high-risk item that retreats re-stops at Gate B (`waiting_human_merge`) after its next `checks_passed` — the old approval stays in history only. When the PR is already actually merged, a red run is never recorded as `checks_failed`: record `pr_merged` and let the build-stage failure path handle it.
+9. Call `hulane_verify_pr_checks`. It verifies the exact PR Head SHA and successful `Hulane PR Checks / verify`. Public repositories require GitHub-side enforcement. A private repository without paid branch protection records `control_plane_verified` instead; missing or non-successful checks always block. While the check run is still in progress, wait asynchronously exactly like a tag build: start one background `gh run watch <run-id> --exit-status --interval 30` Bash task — never a blocking call or repeated polling turns — tell the user the checks are running, arm the waiting-state watchdog in the same round (`hulane_watchdog(id, kind="ci", ci_run_id=<run-id>)`; see "Hulane watchdog"), and end the turn; the completion notification continues with `hulane_verify_pr_checks` and the merge gate. A later resume or `hulane_status` that finds the item `pr_checking` first runs one `gh run list` query for the PR branch: a concluded run goes straight to verification, a still-running one re-arms the background watch and calls `hulane_watchdog(id, kind="ci", ci_run_id=<run-id>)` in the same round (see "Hulane watchdog"). A red run surfacing after the merge gate follows the retreat rule instead of any block→resume workaround: while an item sits in `merging` or `waiting_human_merge` and a red run is found on the PR branch with the PR not actually merged yet, record `hulane_transition(checks_failed)` with evidence citing the red run URL — the item returns to `doing` for a Coder redispatch and consumes one rework round as usual. Flaky red runs prefer a rerun first: a rerun that turns green goes through the `hulane_verify_pr_checks` self-loop re-pin instead of the retreat. A high-risk item that retreats re-stops at Gate B (`waiting_human_merge`) after its next `checks_passed` — the old approval stays in history only. When the PR is already actually merged, a red run is never recorded as `checks_failed`: record `pr_merged` and let the build-stage failure path handle it.
 10. Low/medium risk under either guard mode proceeds with one merge; high risk stops at `waiting_human_merge` for `/hulane_merge_approve`. Every merge command must include `--match-head-commit <persisted-pr-head-sha>` (state-verified, no token); human approval never bypasses checks.
 11. After merge record `pr_merged` with the merged SHA, then split by delivery policy. When the persisted policy is `delivery_required: false` and `skip_allowed: true` (the default), immediately record `policy_skip` with orchestrator actor and evidence citing the Gate A approval record (Issue number, approval_source, delivery_reason), then pass the spec gate and close the exact Issue once (state-verified, no token), record `issue_closed`, and report Done — no human stop. Otherwise STOP at `waiting_tag_confirm` and ask whether to tag; under the on-demand cadence recommend accumulating and shipping via a later batched release with `/hulane_release` (the lightweight no-work-item path). A missing image workflow never authorizes an automatic skip.
 12. Spec gate before any Issue close (all three post-merge paths — policy_skip, approve_skip, and approve_tag→image_verified): while the item sits at `waiting_close` with `spec_sync_required: true` and `specs_synced` unrecorded, call `hulane_record_specs_synced(id, actor=orchestrator, evidence=..., specs_commit_sha=<merged_sha>, spec_delta_dir=openspec/changes/archive/<ID>)`. That tool validates the `merged_sha` tree's `openspec/specs/` structure through Git objects (rejecting malformed specs) and records the self-loop event; `gh issue close` is guard-rejected until it succeeds. Exempt items (spec_sync_required false, small items, grandfathered legacy items) skip this step entirely.
-13. Tag confirmed via `/hulane_tag_approve <ID> [vX.Y.Z]`: create an annotated tag on the merged SHA (name from the user, else next patch of the latest `v*` tag — state it), push the tag, then wait for the tag-triggered image build asynchronously: start one background `gh run watch <run-id> --exit-status --interval 30` Bash task — never a blocking call or repeated polling turns — tell the user the build is running, and end the turn; the session stays usable for other work items while it runs. When the item still sits at `waiting_human_merge` because the user issued this confirmation early, that single explicit human approval covers Gate B plus Gate C: after `hulane_verify_pr_checks` passes, record `approve_merge`, run exactly one merge with `--match-head-commit <persisted-pr-head-sha>` (state-verified, no token), record `pr_merged`, then continue the tag path in the same turn — checks are never bypassed. When the background task completes, check the run conclusion: success dispatches Build Checker; failure records block and leaves the Issue open. If the session ends before the notification arrives, any later resume or `hulane_status` that finds the item `building` first runs one `gh run list` query for the tag: a finished run goes straight to Build Checker, a still-running one re-arms the background watch. Before dispatching Build Checker, run the quota pre-check (before_dispatch with a step name such as `build_checker#1`, then dispatch_done); see "GLM quota pre-check and timer resume".
+13. Tag confirmed via `/hulane_tag_approve <ID> [vX.Y.Z]`: create an annotated tag on the merged SHA (name from the user, else next patch of the latest `v*` tag — state it), push the tag, then wait for the tag-triggered image build asynchronously: start one background `gh run watch <run-id> --exit-status --interval 30` Bash task — never a blocking call or repeated polling turns — tell the user the build is running, arm the waiting-state watchdog in the same round (`hulane_watchdog(id, kind="ci", ci_run_id=<run-id>)`; see "Hulane watchdog"), and end the turn; the session stays usable for other work items while it runs. When the item still sits at `waiting_human_merge` because the user issued this confirmation early, that single explicit human approval covers Gate B plus Gate C: after `hulane_verify_pr_checks` passes, record `approve_merge`, run exactly one merge with `--match-head-commit <persisted-pr-head-sha>` (state-verified, no token), record `pr_merged`, then continue the tag path in the same turn — checks are never bypassed. When the background task completes, check the run conclusion: success dispatches Build Checker; failure records block and leaves the Issue open. If the session ends before the notification arrives, any later resume or `hulane_status` that finds the item `building` first runs one `gh run list` query for the tag: a finished run goes straight to Build Checker, a still-running one re-arms the background watch and calls `hulane_watchdog(id, kind="ci", ci_run_id=<run-id>)` in the same round (see "Hulane watchdog"). Before dispatching Build Checker, run the quota pre-check (before_dispatch with a step name such as `build_checker#1`, then dispatch_done); see "GLM quota pre-check and timer resume".
 14. Build Checker downloads both the Actions artifact and GitHub Release `delivery-metadata.json`, independently queries the matching GHCR version/remote manifest, verifies SBOM and provenance attestations, and compares tag commit to merged SHA. Logs alone never prove delivery. Primary Agent calls `hulane_verify_delivery` with both metadata objects and the registry digest.
 15. Only when all evidence agrees: record image/tag/digest/SHA/run URL/Release URL and verified registry/SBOM/provenance status, pass the step-12 spec gate, close Issue, mark Done.
 16. Skip confirmed via `/hulane_tag_approve <ID> skip`: allow only when `delivery_required: false` and `skip_allowed: true`; record the human confirmation and reason, set `build_status: skipped`, pass the step-12 spec gate, close Issue, mark Done without image evidence. This is the manual override for items already sitting at `waiting_tag_confirm` (for example a session resumed between merge and close); the normal path for skip-allowed items is the automated `policy_skip` in step 11. Abandon confirmed via `/hulane_abandon <ID> <reason>`: only on an explicit human instruction (never as a workaround for a failing build — that is `block`). Apply `hulane_transition(abandon, actor=human:<identity>, evidence=<reason quoting the user's wording>)`; the state machine rejects an orchestrator actor and requires no tester/reviewer/merge/image/spec-sync evidence — the item lands in the terminal `abandoned` state (next_action none) from any non-terminal state, `blocked` and `waiting_tag_confirm` included. An item already bound to an Issue then closes it with exactly one `gh issue close <n> --repo <owner/repo> --reason "not planned" --comment "<reason>"` (state-verified, no token; the guard accepts the `--reason "not planned"` form only from `abandoned` and rejects it from `waiting_close`) and records the `issue_closed` self-loop — it backfills `issue_state: closed` while the status stays `abandoned`, and the step-12 spec gate does not apply (abandonment has no merged tree to validate). An `issue_pending` item has no Issue to close: skip the close, never flush it for abandonment, and report that its `issue_closed` stays rejected until a flush ever binds an Issue.

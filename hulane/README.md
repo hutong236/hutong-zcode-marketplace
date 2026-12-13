@@ -181,11 +181,26 @@ Quota-resume side files never touch `state.json`; all of them live under
   `enabled` (default `true`) switches the tool and the hooks off together,
   `threshold_pct` (default 10) is the remaining-percentage pause threshold, and
   `grace_minutes` (default 2, range 0–120) delays the timer past the reset time.
+  A `watchdog` sub-object (REQ-29) tunes the waiting-state watchdog; a missing or
+  malformed sub-object falls back key by key to:
+  `watchdog.enabled` (default `true`), `dispatch_ttl_minutes` (default 45,
+  range 1–1440), `ci_ttl_minutes` (default 120, range 1–20160),
+  `ci_poll_seconds` (default 60, minimum 30, range 30–600),
+  `max_runtime_minutes` (default 240, range 0.01–20160 — decimals exist so tests
+  can exercise the fallback with a tiny runtime), and
+  `quota_overdue_margin_minutes` (default 5, range 0–1440, added on top of
+  `grace_minutes` for the `timer_overdue` trigger).
 - `checkpoints/<ID>.json` — one checkpoint per Work Item.
 - `timers/<timer_id>.pid` — written by the timer command itself; read to tell
   whether a timer process is still alive.
+- `watchdogs/<ID>.json` — one watchdog descriptor per Work Item (REQ-29):
+  `{watchdog_id, pid, kind, armed_at, deadline_epoch_s, ci}`. The watchdog script
+  writes its own pid on startup and re-reads the file every round — a `watchdog_id`
+  that is not its own (a renewal re-armed with a fresh id) makes the old watchdog
+  exit silently, so renewal never double-wakes.
 - `audit.jsonl` — append-only audit (key read, quota check, timer armed,
-  checkpoint written, terminal closure); never contains the key.
+  checkpoint written, terminal closure, watchdog armed/fired/exit); never
+  contains the key.
 
 `degraded` is null or exactly one of: `key_missing` (no usable coding-plan key —
 a value shorter than 8 characters counts as missing), `api_unavailable` (quota
@@ -199,6 +214,54 @@ command was denied that way. When the quota API is degraded at the same time,
 `degraded` reports the API-side reason (`key_missing` or `api_unavailable`)
 instead of `timer_command_rejected`, because that is the more fundamental
 problem; `timer_rejected` still carries the rejected command.
+
+Waiting-state watchdog (REQ-29): after the orchestrator ends its turn into a
+passive wait, three wake sources keep the pipeline alive — the quota timer, a
+background `gh run watch` CI watch, and a dispatch completion notice. Any of
+them dying or hanging used to leave the wait silent forever (the resume hooks
+only fire when the user speaks again). Before ending such a turn the orchestrator
+calls `hulane_watchdog`:
+
+- `kind="quota_pause"` (requires a paused, not-yet-resumed checkpoint) covers a
+  dead quota timer (`timer_dead` — the timer's PID no longer exists) and the
+  timer-less degraded path (`timer_overdue` — now is past `next_reset` +
+  `grace_minutes` + `quota_overdue_margin_minutes`, no timer required; before
+  that point nothing fires, so no wake-up loop).
+- `kind="dispatch"` (requires an armed checkpoint with `dispatch.in_flight`)
+  fires `dispatch_ttl` when the dispatch exceeds `dispatch_ttl_minutes` past
+  `dispatch.started_at`; `dispatch_done` accounting or a quota pause resolving
+  the wait makes the watchdog exit silently, and a stale `in_flight` marker left
+  on a paused checkpoint never fires.
+- `kind="ci"` (requires the item in `pr_checking`/`building` plus `ci_run_id`)
+  probes `gh run view <id> --json status,conclusion` with a single 20-second
+  timeout every poll interval (`ci_poll_seconds`): a completed run fires
+  `ci_concluded` with its conclusion, repeated gh failures only count (never
+  fire), and the `ci_ttl_minutes` deadline fires `ci_ttl`. The naked
+  `gh run watch` stays the primary channel — the watchdog only detects the
+  conclusion and provides TTL fallbacks.
+
+Every kind is additionally bounded by `max_runtime_minutes`
+(`watchdog_max_runtime`). `arm` returns one single-call node background command
+(pre-checked by both the privilege and the discipline guard; a rejection returns
+`none` + `degraded=watchdog_command_rejected` with no command); a live same-kind
+watchdog whose deadline has not passed returns `reuse` with no new command;
+`extend=true` re-arms with a fresh deadline and fresh id — the superseded
+watchdog notices the descriptor's new `watchdog_id` on its next round and exits
+silently, so renewal never double-wakes. Resolution (checkpoint left the
+waiting state, terminal item, CI wait left) also exits silently with no marker.
+A trigger prints one `HULANE_WATCHDOG reason=<reason> item=… step=…` line
+carrying the wake instruction — the orchestrator always re-verifies the facts
+first (`gh run list` for CI, worktree inspection for `dispatch_ttl`) and never
+flows a transition from the marker alone; `timer_dead`/`timer_overdue` go
+straight to `hulane_quota_resume(mode=on_wake)` without asking the user.
+Audits are `watchdog_armed` / `watchdog_fired` / `watchdog_exit`, key-free.
+Capability boundary: the watchdog only detects and wakes — it never re-dispatches
+subagents, never replaces guard or state-machine decisions, never reads keys or
+calls the quota API, and never rewrites `state.json` or checkpoints. A watchdog
+dying together with its watched wait (whole-machine restart) is covered by the
+existing SessionStart/UserPromptSubmit hint layer. The `HULANE_WATCHDOG_GH_BIN`
+environment variable swaps the gh binary used by the CI probe — test injection
+only, never used in production flows.
 
 Image delivery is complete only after the Actions artifact and GitHub Release
 metadata agree with the merged SHA and an independent GHCR digest lookup. The

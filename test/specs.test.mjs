@@ -161,7 +161,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     requirementCounts[capability] = spec.requirements.length;
   }
   assert.equal(requirementCounts["hulane-release-workflow"], 7);
-  assert.equal(requirementCounts["hulane-work-item-lifecycle"], 14);
+  assert.equal(requirementCounts["hulane-work-item-lifecycle"], 16);
   assert.equal(requirementCounts["hulane-execution-discipline"], 5);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
@@ -170,7 +170,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-24", "BUG-25", "BUG-28", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-24", "BUG-25", "BUG-28", "REQ-11", "REQ-14", "REQ-17", "REQ-29", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
@@ -190,7 +190,8 @@ test("dogfood specs in this repository pass their own validator", () => {
   // BUG-24 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——四种 --continue
   // 收尾形态补触发与行归属,原八个场景逐字保留+新增五个场景);
   // BUG-25 的 delta:lifecycle 一个 MODIFIED 组(派发断点与定时器 + 额度暂停)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-24": ["MODIFIED"], "BUG-25": ["MODIFIED"], "BUG-28": ["ADDED"] };
+  // REQ-29 的 delta:lifecycle 一个 ADDED 组(等待态统一看护,组内两个需求)
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-24": ["MODIFIED"], "BUG-25": ["MODIFIED"], "BUG-28": ["ADDED"], "REQ-29": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -352,9 +353,10 @@ test("dogfood specs in this repository pass their own validator", () => {
     "接口降级与审计",
   ];
   assert.deepEqual(req17.groups.flatMap((group) => group.requirements), quotaRequirements);
-  // REQ-17 六个需求之后依次是 BUG-18 的 ADDED 需求(需求 12→13)
+  // REQ-17 六个需求之后依次是 BUG-18 的 ADDED 需求(需求 12→13);
+  // 再后是 BUG-28 的 ADDED 需求(需求 13→14)与 REQ-29 的两个看护需求(需求 14→16)
   assert.deepEqual(lifecycle.requirements.slice(6, 12).map((requirement) => requirement.name), quotaRequirements);
-  assert.deepEqual(lifecycle.requirements.slice(12).map((requirement) => requirement.name), ["PR 检查核验与 merging 态重钉", "合并门后 CI 异红的合法回退(checks_failed)"]);
+  assert.deepEqual(lifecycle.requirements.slice(12).map((requirement) => requirement.name), ["PR 检查核验与 merging 态重钉", "合并门后 CI 异红的合法回退(checks_failed)", "看护任务与唤醒标记", "看护唤醒处置与单写者保护"]);
   // BUG-19 主规格合并落位:重启兜底与防撞车七 scenario(防撞车删除,凭证无关/
   // 记账不验凭证/异币唤醒按 stale 新增,定时器在役或已续跑改写),接口降级与
   // 审计四 scenario 原样保留
@@ -479,5 +481,42 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.deepEqual(pauseRequirement.scenarios, [
     "剩余低于阈值暂停",
     "阈值可配",
+  ]);
+  // REQ-29 的 delta:lifecycle 一个 ADDED 组(等待态统一看护,组内两个需求)
+  const req29 = validateSpecFile(
+    `openspec/changes/archive/REQ-29/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "REQ-29", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(req29.groups.flatMap((group) => group.requirements), [
+    "看护任务与唤醒标记",
+    "看护唤醒处置与单写者保护",
+  ]);
+  // REQ-29 主规格合并落位:两个看护需求按序追加在末尾(需求 14→16)
+  assert.deepEqual(lifecycle.requirements.slice(14).map((requirement) => requirement.name), [
+    "看护任务与唤醒标记",
+    "看护唤醒处置与单写者保护",
+  ]);
+  const watchdogRequirement = lifecycle.requirements.find((requirement) => requirement.name === "看护任务与唤醒标记");
+  assert.deepEqual(watchdogRequirement.scenarios, [
+    "定时器死亡的暂停断点唤醒",
+    "过重置时刻的无定时器降级路径也唤醒",
+    "在役定时器与正常等待不误触",
+    "派发超 TTL 唤醒、记账后不误触",
+    "CI 结论探测与网络悬死容忍",
+    "取代与复用",
+    "命令零误拒与被拒降级",
+    "配置缺省回默认与开关",
+    "看护旁路无副作用",
+  ]);
+  const wakeHandlingRequirement = lifecycle.requirements.find((requirement) => requirement.name === "看护唤醒处置与单写者保护");
+  assert.deepEqual(wakeHandlingRequirement.scenarios, [
+    "A 类标记走 on_wake",
+    "C 类活动新鲜续期",
+    "C 类悬死重派带警示",
+    "C 类续期上限人工升级",
+    "B 类先复核再续走",
+    "迟到守望通知幂等",
+    "消解后的标记与无标记退出均为无操作",
+    "看护不越权且自死有兜底",
   ]);
 });

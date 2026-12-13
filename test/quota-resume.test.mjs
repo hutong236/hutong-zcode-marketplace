@@ -24,6 +24,7 @@ import {
   quotaResume,
 } from "../hulane/scripts/lib/quota-resume.mjs";
 import {
+  WATCHDOG_DEFAULT_CONFIG,
   closeTerminalCheckpoint,
   formatBeijing,
   isTimerAlive,
@@ -324,11 +325,12 @@ test("quota resume config switches the feature off and tolerates corrupt files",
   fs.writeFileSync(path.join(dir, "checkpoints", "REQ-17.json"), "{not json");
   fs.writeFileSync(path.join(dir, "config.json"), "{\"threshold_pct\": \"high\"");
   assert.equal(readCheckpoint(root, "REQ-17"), null);
-  assert.deepEqual(readConfig(root), { enabled: true, threshold_pct: 10, grace_minutes: 2 });
+  // REQ-29 起 readConfig 追加归一化的 watchdog 子对象;三个既有键的归一行为不变
+  assert.deepEqual(readConfig(root), { enabled: true, threshold_pct: 10, grace_minutes: 2, watchdog: { ...WATCHDOG_DEFAULT_CONFIG } });
   fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ threshold_pct: 25, grace_minutes: 5 }));
-  assert.deepEqual(readConfig(root), { enabled: true, threshold_pct: 25, grace_minutes: 5 });
+  assert.deepEqual(readConfig(root), { enabled: true, threshold_pct: 25, grace_minutes: 5, watchdog: { ...WATCHDOG_DEFAULT_CONFIG } });
   fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ threshold_pct: 250, grace_minutes: -1, enabled: "no" }));
-  assert.deepEqual(readConfig(root), { enabled: true, threshold_pct: 10, grace_minutes: 2 });
+  assert.deepEqual(readConfig(root), { enabled: true, threshold_pct: 10, grace_minutes: 2, watchdog: { ...WATCHDOG_DEFAULT_CONFIG } });
 });
 
 // ── before_dispatch:读密钥提示、断点、定时器命令、审计 ──────────────────────
@@ -1899,7 +1901,7 @@ test("the MCP server awaits the quota resume tool", () => {
   assert.equal(result.status, 0, result.stderr);
   const responses = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
   const tools = responses.find((response) => response.id === 1).result.tools;
-  assert.equal(tools.length, 16);
+  assert.equal(tools.length, 17);
   assert.equal(tools.filter((entry) => entry.name === "hulane_quota_resume").length, 1);
   const call = responses.find((response) => response.id === 2).result;
   assert.equal(call.isError, undefined);
