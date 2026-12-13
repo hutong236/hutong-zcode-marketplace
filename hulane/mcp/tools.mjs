@@ -20,6 +20,7 @@ import { DEFAULT_PR_CHECK, verifyPullRequestChecks } from "../scripts/lib/pr-che
 import { CAPABILITY_SPEC_FILE, isCapabilitySpecPath, SPECS_DIR, validateSpecFile } from "../scripts/lib/specs.mjs";
 import { quotaResume } from "../scripts/lib/quota-resume.mjs";
 import { closeTerminalCheckpoint } from "../scripts/lib/quota-resume-store.mjs";
+import { planWatchdog } from "../scripts/lib/watchdog.mjs";
 
 const objectSchema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const text = { type: "string", minLength: 1 };
@@ -171,6 +172,18 @@ export const TOOL_DEFINITIONS = Object.freeze([
     }, ["id", "mode"]),
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
+  {
+    name: "hulane_watchdog",
+    description: "Waiting-state watchdog (REQ-29): the orchestrator calls it before ending any turn that enters a passive wait, covering three wake-source failures — a dead quota timer (kind=quota_pause, requires a paused not-yet-resumed checkpoint), a hung CI watch (kind=ci, requires the item in pr_checking/building plus ci_run_id), and a stuck subagent dispatch (kind=dispatch, requires an armed checkpoint with dispatch.in_flight=true). Preconditions not met return watchdog_action=none with a reason and never block the pipeline — no watchdog just degrades to waiting as before. arm returns one single-call node background command (absolute bundled-script path, watchdog id, deadline); the command is pre-checked by both the privilege guard and the discipline guard, and a rejection returns none with degraded=watchdog_command_rejected and no command. A live same-kind watchdog whose deadline has not passed returns reuse with no new command. extend=true re-arms with a fresh deadline (dispatch: now+TTL) and a fresh id — the superseded watchdog exits silently on its next check, so renewal never double-wakes. Watchdogs poll, detect resolution or supersession silently (no marker), and print an HULANE_WATCHDOG-prefixed marker (reason timer_dead/timer_overdue/dispatch_ttl/ci_concluded/ci_ttl/watchdog_max_runtime with item/step and wake instructions) only on real triggers. The watchdog never reads keys, never calls the quota API, never re-dispatches subagents, and never rewrites state.json or checkpoints; audits are watchdog_armed/watchdog_fired/watchdog_exit.",
+    inputSchema: objectSchema({
+      id,
+      kind: { enum: ["quota_pause", "dispatch", "ci"] },
+      ci_run_id: { type: "string", minLength: 1 },
+      ci_repository: { type: "string" },
+      extend: { type: "boolean" },
+    }, ["id", "kind"]),
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
 ]);
 
 function repositoryFor(root, explicit) {
@@ -288,6 +301,19 @@ export function callTool(name, args = {}, context = {}) {
     // 唯一返回 Promise 的工具(额度接口是异步调用),server.mjs 已 await callTool;
     // 其余工具保持同步返回。context.quotaResume 仅供测试注入依赖(fetch、配置路径、now 等)
     return quotaResume(args, { root, sessionId: context.sessionId ?? null, ...context.quotaResume });
+  }
+  if (name === "hulane_watchdog") {
+    // 等待态看护(REQ-29):pluginRoot 由 server.mjs 传入(同 hulane_initialize
+    // 先例),生成随包脚本的绝对路径命令;校验走通用 validateInput,本分支只做规划
+    return planWatchdog({
+      root,
+      pluginRoot: context.pluginRoot ?? null,
+      item: args.id,
+      kind: args.kind,
+      ciRunId: args.ci_run_id ?? null,
+      ciRepository: args.ci_repository ?? null,
+      extend: args.extend === true,
+    });
   }
 
   if (name === "hulane_open_work_item") {

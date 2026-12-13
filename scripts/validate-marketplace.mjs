@@ -186,7 +186,7 @@ for (const requiredFile of [
 }
 
 const { TOOL_DEFINITIONS } = await import(new URL("../hulane/mcp/tools.mjs", import.meta.url));
-assert(TOOL_DEFINITIONS.length === 16, `expected 16 MCP tools, found ${TOOL_DEFINITIONS.length}`);
+assert(TOOL_DEFINITIONS.length === 17, `expected 17 MCP tools, found ${TOOL_DEFINITIONS.length}`);
 assert(new Set(TOOL_DEFINITIONS.map((tool) => tool.name)).size === TOOL_DEFINITIONS.length, "MCP tool names must be unique");
 assert(TOOL_DEFINITIONS.some((tool) => tool.name === "hulane_record_specs_synced"),
   "specs_synced evidence tool is missing from the MCP catalog");

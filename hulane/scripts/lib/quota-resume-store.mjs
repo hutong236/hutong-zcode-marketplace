@@ -26,6 +26,17 @@ export const CHECKPOINT_SCHEMA_VERSION = 1;
 export const CHECKPOINT_STATES = Object.freeze(["armed", "paused", "idle", "closed"]);
 // 缺省即这些值(先例:guard.mjs 读 guard-allowlist.json)
 export const DEFAULT_CONFIG = Object.freeze({ enabled: true, threshold_pct: 10, grace_minutes: 2 });
+// 等待态统一看护(REQ-29)的配置缺省:与三个既有键同一份 config.json 下的
+// watchdog 子对象,缺失/损坏/非法类型逐键回默认。max_runtime_minutes 允许小数
+// (最小 0.01 分钟),供测试以极小值验证兜底触发;ci_poll_seconds 下限 30。
+export const WATCHDOG_DEFAULT_CONFIG = Object.freeze({
+  enabled: true,
+  dispatch_ttl_minutes: 45,
+  ci_ttl_minutes: 120,
+  ci_poll_seconds: 60,
+  max_runtime_minutes: 240,
+  quota_overdue_margin_minutes: 5,
+});
 // 钩子一次最多提示的断点数,控制注入上下文的体积
 const MAX_HINTS = 10;
 
@@ -79,16 +90,38 @@ function readJsonFile(file) {
   }
 }
 
-// 配置缺失、损坏或字段类型不对时逐项回默认值
+// 配置缺失、损坏或字段类型不对时逐项回默认值。REQ-29 起追加 watchdog 子对象
+// (既有三键的归一行为零变化):子对象缺失/不是对象时整体回默认,键值缺失或
+// 非法类型(非有限数、越出范围、非布尔)逐键回默认
+function boundedNumber(value, fallback, minimum, maximum) {
+  return Number.isFinite(value) && value >= minimum && value <= maximum ? value : fallback;
+}
+
 export function readConfig(root) {
   const parsed = readJsonFile(configPath(root));
   const source = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   const threshold = source.threshold_pct;
   const grace = source.grace_minutes;
+  const watchdogSource = source.watchdog && typeof source.watchdog === "object" && !Array.isArray(source.watchdog)
+    ? source.watchdog
+    : {};
   return {
     enabled: typeof source.enabled === "boolean" ? source.enabled : DEFAULT_CONFIG.enabled,
     threshold_pct: Number.isFinite(threshold) && threshold >= 0 && threshold <= 100 ? threshold : DEFAULT_CONFIG.threshold_pct,
     grace_minutes: Number.isFinite(grace) && grace >= 0 && grace <= 120 ? grace : DEFAULT_CONFIG.grace_minutes,
+    watchdog: {
+      enabled: typeof watchdogSource.enabled === "boolean" ? watchdogSource.enabled : WATCHDOG_DEFAULT_CONFIG.enabled,
+      dispatch_ttl_minutes: boundedNumber(watchdogSource.dispatch_ttl_minutes, WATCHDOG_DEFAULT_CONFIG.dispatch_ttl_minutes, 1, 1440),
+      ci_ttl_minutes: boundedNumber(watchdogSource.ci_ttl_minutes, WATCHDOG_DEFAULT_CONFIG.ci_ttl_minutes, 1, 20160),
+      ci_poll_seconds: boundedNumber(watchdogSource.ci_poll_seconds, WATCHDOG_DEFAULT_CONFIG.ci_poll_seconds, 30, 600),
+      max_runtime_minutes: boundedNumber(watchdogSource.max_runtime_minutes, WATCHDOG_DEFAULT_CONFIG.max_runtime_minutes, 0.01, 20160),
+      quota_overdue_margin_minutes: boundedNumber(
+        watchdogSource.quota_overdue_margin_minutes,
+        WATCHDOG_DEFAULT_CONFIG.quota_overdue_margin_minutes,
+        0,
+        1440,
+      ),
+    },
   };
 }
 

@@ -98,8 +98,8 @@ function specsRepository({ malformed = false, withSpecs = true } = {}) {
 }
 
 test("MCP tool catalog is deterministic and input schemas reject extra fields", () => {
-  assert.equal(TOOL_DEFINITIONS.length, 16);
-  assert.equal(new Set(TOOL_DEFINITIONS.map((tool) => tool.name)).size, 16);
+  assert.equal(TOOL_DEFINITIONS.length, 17);
+  assert.equal(new Set(TOOL_DEFINITIONS.map((tool) => tool.name)).size, 17);
   const preflight = TOOL_DEFINITIONS.find((tool) => tool.name === "hulane_preflight");
   assert.deepEqual(validateInput(preflight.inputSchema, { unexpected: true }), ["arguments.unexpected is not allowed"]);
 });
@@ -149,7 +149,7 @@ test("MCP server supports modern discovery and legacy initialization", () => {
   assert.ok(responses.find((response) => response.id === "discover").result.supportedVersions.includes("2026-07-28"));
   assert.equal(responses.find((response) => response.id === "modern-list").result.resultType, "complete");
   assert.equal(responses.find((response) => response.id === 1).result.protocolVersion, "2025-11-25");
-  assert.equal(responses.find((response) => response.id === 2).result.tools.length, 16);
+  assert.equal(responses.find((response) => response.id === 2).result.tools.length, 17);
   assert.equal(responses.find((response) => response.id === 3).result.isError, undefined);
   assert.equal(responses.find((response) => response.id === 4).result.structuredContent.valid, true);
   assert.ok(fs.existsSync(path.join(root, ".hulane", "state.json")));
