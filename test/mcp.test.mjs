@@ -189,6 +189,48 @@ test("generic transitions cannot bypass dedicated worktree, PR-check, or deliver
   }, { cwd: root, pluginRoot: path.join(repositoryRoot, "hulane") }), /reserved/);
 });
 
+// BUG-28:合并门后 CI 异红的合法回退经通用 transition 工具即达——
+// checks_failed 不在 reserved 名单,merging 夹具一次事件落 doing,
+// 无需 block→resume(to=pr_open) 绕行
+test("generic transition tool carries the post-merge-gate checks_failed retreat to doing", () => {
+  const root = gitRepository();
+  const item = {
+    ...createWorkItem({
+      id: "BUG-28",
+      issue_number: 28,
+      title: "Post-merge-gate red run",
+      risk_level: "low",
+      delivery_required: false,
+      delivery_reason: "Docs only",
+      skip_allowed: true,
+    }),
+    status: "merging",
+    human_approval: "approved",
+    tester_result: "passed",
+    reviewer_result: "approved",
+    pr_number: 28,
+    pr_checks: "passed",
+    pr_check_name: "Hulane PR Checks / verify",
+    pr_check_run_url: "https://github.com/acme/demo/actions/runs/456",
+    pr_head_sha: "b".repeat(40),
+    merge_guard_mode: "github_required_checks",
+    required_checks_enforced: true,
+  };
+  writeStore(root, { schema_version: 2, repository: "acme/demo", revision: 0, updated_at: new Date().toISOString(), items: { [item.id]: item } });
+  const result = callTool("hulane_transition", {
+    id: "BUG-28",
+    event: "checks_failed",
+    actor: "orchestrator",
+    evidence: "red run after the merge gate: https://github.com/acme/demo/actions/runs/999",
+    sync: false,
+  }, { cwd: root, pluginRoot });
+  assert.equal(result.item.status, "doing");
+  assert.equal(result.item.next_action, "return_to_coder");
+  assert.equal(result.item.rework_count, 1);
+  assert.equal(result.item.pr_checks, "failed");
+  assert.equal(result.item.merge_guard_mode, "unverified");
+});
+
 test("hulane_record_specs_synced validates the merged tree then records the evidence", () => {
   const { root, sha } = specsRepository();
   const result = callTool("hulane_record_specs_synced", {

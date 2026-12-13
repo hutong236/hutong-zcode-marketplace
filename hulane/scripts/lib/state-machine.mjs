@@ -62,8 +62,13 @@ const STATIC_TRANSITIONS = Object.freeze({
   review: { changes_requested: "doing", review_approved: "pr_open" },
   pr_open: { pr_created: "pr_checking" },
   pr_checking: { checks_failed: "doing" },
-  waiting_human_merge: { approve_merge: "merging" },
-  merging: { pr_merged: "waiting_tag_confirm" },
+  // BUG-28:合并门后 CI 异红的合法回退——waiting_human_merge 与 merging 各开一条
+  // checks_failed→doing 出边,消除「CI 异红落在合并门之后」时的 block→resume(to=pr_open)
+  // 绕行。落 doing 而非 pr_checking:checks_failed 是 REWORK_EVENTS 每次恰扣一,落
+  // pr_checking 需二次事件再扣一次;副作用 next_action=return_to_coder 与 doing 语义
+  // 吻合;假红抖动由 BUG-18 的 merging 自环覆盖,回退只服务真红返工
+  waiting_human_merge: { approve_merge: "merging", checks_failed: "doing" },
+  merging: { checks_failed: "doing", pr_merged: "waiting_tag_confirm" },
   waiting_tag_confirm: { approve_tag: "building", approve_skip: "waiting_close", policy_skip: "waiting_close" },
   building: { image_verified: "waiting_close" },
   // specs_synced 是 waiting_close 上的自环:记录规格同步证据,不改变状态,
@@ -396,7 +401,9 @@ function targetFor(item, event, payload) {
     // 原地更新 pr_head_sha 等守卫证据,状态保持 merging。自环必须置于风险分流
     // 之前:merging 里的高风险单已经过 Gate B 的 approve_merge,不得弹回
     // waiting_human_merge 制造第二个死锁。自环不消耗 rework 预算(checks_passed
-    // 不在 REWORK_EVENTS),patch 证据强制(applyEvent)照常生效
+    // 不在 REWORK_EVENTS),patch 证据强制(applyEvent)照常生效。
+    // 分工(BUG-28 补注):自环服务抖动重钉(红 run 重跑转绿、head 前移),
+    // checks_failed 出边服务真红返工——两者互补,互不替代
     if (item.status === "merging") return "merging";
     if (item.status !== "pr_checking") throw new Error("checks_passed is only valid from pr_checking or merging");
     // Gate B 只由高风险触发;控制面守卫的低/中风险依赖已核验的补偿控制
@@ -588,6 +595,8 @@ export function applyEvent(item, event, payload = {}, now = () => new Date()) {
     next.required_checks_enforced = false;
     next.next_action = "verify_pr_checks";
   } else if (event === "checks_failed") {
+    // BUG-28:三个源状态(pr_checking/waiting_human_merge/merging)共用同一份
+    // return_to_coder 副作用——守卫证据字段整体清空,返工后重走 verify 全链
     next.pr_checks = "failed";
     next.pr_check_name = null;
     next.pr_check_run_url = null;

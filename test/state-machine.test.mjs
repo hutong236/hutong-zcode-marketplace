@@ -359,6 +359,107 @@ test("merging re-pin still enforces the checks_passed evidence chain", () => {
   assert.equal(item.revision, 1);
 });
 
+// ===== BUG-28:合并门后 CI 异红的合法回退(checks_failed→doing) =====
+// 工单经 checks_passed 进入 merging(高风险单为 waiting_human_merge)后第二个
+// CI 工作流转红,此前无出边只能 block→resume(to=pr_open) 绕行污染审计;现开
+// checks_failed→doing 合法回退,落 doing 而非 pr_checking(REWORK_EVENTS 每次恰
+// 扣一,落 pr_checking 需二次事件再扣一次),副作用与 pr_checking 源完全一致。
+
+// waiting_human_merge 夹具:高风险单停 Gate B,同款守卫字段齐全
+function waitingHumanMergeItem(overrides = {}) {
+  return {
+    ...mergingItem({ risk_level: "high", ...overrides }),
+    status: "waiting_human_merge",
+  };
+}
+
+test("merging and waiting_human_merge retreat to doing on checks_failed with identical side effects", () => {
+  for (const [label, base] of [["merging", mergingItem()], ["waiting_human_merge", waitingHumanMergeItem()]]) {
+    const retreated = move(base, "checks_failed");
+    assert.equal(retreated.status, "doing", label);
+    assert.equal(retreated.rework_count, base.rework_count + 1, label);
+    assert.equal(retreated.next_action, "return_to_coder", label);
+    assert.equal(retreated.pr_checks, "failed", label);
+    assert.equal(retreated.pr_check_name, null, label);
+    assert.equal(retreated.pr_check_run_url, null, label);
+    assert.equal(retreated.pr_head_sha, null, label);
+    assert.equal(retreated.merge_guard_mode, "unverified", label);
+    assert.equal(retreated.required_checks_enforced, false, label);
+    const last = retreated.history.at(-1);
+    assert.equal(last.event, "checks_failed", label);
+    assert.equal(last.from, label, label);
+    assert.equal(last.to, "doing", label);
+    assert.equal(validateWorkItem(retreated), true, label);
+  }
+});
+
+test("high-risk items re-clear Gate B in full after retreating from waiting_human_merge", () => {
+  let item = waitingHumanMergeItem();
+  item = move(item, "checks_failed");
+  assert.equal(item.status, "doing");
+  // 重走全链:返工→测试→评审→PR→检查→再次落 waiting_human_merge(而非 merging)
+  item = move(item, "code_complete");
+  item = move(item, "tests_passed");
+  item = move(item, "review_approved");
+  item = move(item, "pr_created", { pr_number: 42, github_pr_url: "https://github.com/acme/demo/pull/42" });
+  assert.equal(item.status, "pr_checking");
+  item = move(item, "checks_passed", githubGuard);
+  assert.equal(item.status, "waiting_human_merge");
+  assert.equal(item.next_action, "human_merge_approval");
+  // 旧批准只存 history:必须新的 human approve_merge 才进 merging
+  item = move(item, "approve_merge", {}, "human:owner");
+  assert.equal(item.status, "merging");
+  assert.equal(item.rework_count, 1); // 全链只扣了回退那一次
+});
+
+test("a single retreat consumes the rework budget exactly once", () => {
+  // 夹具外覆盖:createWorkItem 不接受 rework_count,经 overrides 传入会被丢弃
+  const item = { ...mergingItem(), rework_count: 1 };
+  const retreated = move(item, "checks_failed");
+  assert.equal(retreated.status, "doing");
+  assert.equal(retreated.rework_count, 2);
+});
+
+test("retreat at the rework limit blocks with the source state recorded", () => {
+  for (const [label, base] of [["merging", mergingItem()], ["waiting_human_merge", waitingHumanMergeItem()]]) {
+    const exhausted = { ...base, rework_count: 3, rework_limit: 3 };
+    const blocked = move(exhausted, "checks_failed");
+    assert.equal(blocked.status, "blocked", label);
+    assert.match(blocked.block_reason, /Rework limit 3 exhausted after checks_failed/, label);
+    assert.equal(blocked.previous_status, label, label);
+    assert.equal(blocked.next_action, "human_intervention", label);
+    assert.equal(validateWorkItem(blocked), true, label);
+  }
+});
+
+test("other events stay rejected on both merge-gate states", () => {
+  const merging = mergingItem();
+  // pr_created 带齐 patch 以越过 applyEvent 证据前置,才能命中 Invalid transition
+  assert.throws(
+    () => move(merging, "pr_created", { pr_number: 43, github_pr_url: "https://github.com/acme/demo/pull/43" }),
+    /Invalid transition/,
+  );
+  for (const event of ["tests_failed", "changes_requested"]) {
+    assert.throws(() => move(merging, event), /Invalid transition/, event);
+  }
+  const gate = waitingHumanMergeItem();
+  // pr_merged 同样带齐 patch(merged_sha + 守卫齐全)以越过证据前置
+  assert.throws(() => move(gate, "pr_merged", { merged_sha: sha }), /Invalid transition/);
+  for (const event of ["tests_failed", "changes_requested"]) {
+    assert.throws(() => move(gate, event), /Invalid transition/, event);
+  }
+  assert.equal(merging.status, "merging");
+  assert.equal(gate.status, "waiting_human_merge");
+});
+
+test("the checks_passed self-loop keeps priority over the new retreat edge", () => {
+  const item = { ...mergingItem(), rework_count: 2 };
+  const repinned = move(item, "checks_passed", githubGuard);
+  assert.equal(repinned.status, "merging");
+  assert.equal(repinned.rework_count, 2); // 自环不扣预算,新出边存在不扰自环优先
+  assert.equal(repinned.next_action, "merge_pr");
+});
+
 test("planning requires an isolated branch and worktree", () => {
   let item = move(runtimeItem(), "approve_requirement", {}, "human:owner");
   assert.throws(() => move(item, "start_planning"), /requires branch/);

@@ -161,7 +161,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     requirementCounts[capability] = spec.requirements.length;
   }
   assert.equal(requirementCounts["hulane-release-workflow"], 7);
-  assert.equal(requirementCounts["hulane-work-item-lifecycle"], 13);
+  assert.equal(requirementCounts["hulane-work-item-lifecycle"], 14);
   assert.equal(requirementCounts["hulane-execution-discipline"], 5);
 
   // 扫描全部决策史归档 delta:新增归档自动纳入校验
@@ -170,7 +170,7 @@ test("dogfood specs in this repository pass their own validator", () => {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-24", "BUG-25", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
+  assert.deepEqual(archivedIds, ["BUG-15", "BUG-16", "BUG-18", "BUG-19", "BUG-20", "BUG-21", "BUG-23", "BUG-24", "BUG-25", "BUG-28", "REQ-11", "REQ-14", "REQ-17", "REQ-3", "REQ-5", "REQ-7", "REQ-9"]);
   // REQ-7 的 delta 是首个 MODIFIED 归档:两个能力各一个 MODIFIED 组;
   // REQ-11 的 delta:新能力四个 ADDED + 两个能力各展期一个 MODIFIED 条目;
   // REQ-14 的 delta:两个能力各一个 ADDED 组(互补不变量 + 作废终态);
@@ -190,7 +190,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   // BUG-24 的 delta:discipline 一个 MODIFIED 组(提交内容卫生检查——四种 --continue
   // 收尾形态补触发与行归属,原八个场景逐字保留+新增五个场景);
   // BUG-25 的 delta:lifecycle 一个 MODIFIED 组(派发断点与定时器 + 额度暂停)
-  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-24": ["MODIFIED"], "BUG-25": ["MODIFIED"] };
+  const expectedGroups = { "REQ-3": ["ADDED"], "REQ-5": ["ADDED"], "REQ-7": ["MODIFIED", "MODIFIED"], "REQ-9": ["ADDED"], "REQ-11": ["ADDED", "MODIFIED"], "REQ-14": ["ADDED", "ADDED"], "REQ-17": ["ADDED"], "BUG-15": ["MODIFIED", "ADDED"], "BUG-16": ["MODIFIED", "MODIFIED"], "BUG-18": ["ADDED"], "BUG-19": ["MODIFIED"], "BUG-20": ["MODIFIED"], "BUG-21": ["MODIFIED"], "BUG-23": ["MODIFIED"], "BUG-24": ["MODIFIED"], "BUG-25": ["MODIFIED"], "BUG-28": ["ADDED"] };
   for (const id of archivedIds) {
     const delta = validateSpecFile(
       `openspec/changes/archive/${id}/${DELTA_SPEC_FILE}`,
@@ -354,7 +354,7 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.deepEqual(req17.groups.flatMap((group) => group.requirements), quotaRequirements);
   // REQ-17 六个需求之后依次是 BUG-18 的 ADDED 需求(需求 12→13)
   assert.deepEqual(lifecycle.requirements.slice(6, 12).map((requirement) => requirement.name), quotaRequirements);
-  assert.deepEqual(lifecycle.requirements.slice(12).map((requirement) => requirement.name), ["PR 检查核验与 merging 态重钉"]);
+  assert.deepEqual(lifecycle.requirements.slice(12).map((requirement) => requirement.name), ["PR 检查核验与 merging 态重钉", "合并门后 CI 异红的合法回退(checks_failed)"]);
   // BUG-19 主规格合并落位:重启兜底与防撞车七 scenario(防撞车删除,凭证无关/
   // 记账不验凭证/异币唤醒按 stale 新增,定时器在役或已续跑改写),接口降级与
   // 审计四 scenario 原样保留
@@ -441,6 +441,25 @@ test("dogfood specs in this repository pass their own validator", () => {
   assert.deepEqual(bug25.groups.flatMap((group) => group.requirements), [
     "派发断点与定时器",
     "额度暂停",
+  ]);
+  // BUG-28 的 delta:lifecycle 一个 ADDED 组(合并门后 CI 异红的合法回退)
+  const bug28 = validateSpecFile(
+    `openspec/changes/archive/BUG-28/${DELTA_SPEC_FILE}`,
+    fs.readFileSync(path.join(archiveRoot, "BUG-28", DELTA_SPEC_FILE), "utf8"),
+  );
+  assert.deepEqual(bug28.groups.flatMap((group) => group.requirements), [
+    "合并门后 CI 异红的合法回退(checks_failed)",
+  ]);
+  // BUG-28 主规格合并落位:回退需求七个 scenario 按序齐备(需求 13→14)
+  const retreatRequirement = lifecycle.requirements.find((requirement) => requirement.name === "合并门后 CI 异红的合法回退(checks_failed)");
+  assert.deepEqual(retreatRequirement.scenarios, [
+    "merging 态 CI 异红回退返工",
+    "waiting_human_merge 态对称回退",
+    "预算超限转 blocked",
+    "抖动仍走自环而非回退",
+    "高风险返工后重新过 Gate B",
+    "其余事件仍拒绝",
+    "授权与守卫零改动",
   ]);
   // BUG-25 主规格合并落位:派发断点与定时器八 scenario(原五个逐字保留,先写断点
   // 再返回定时器补 closed 例外,新增终态收口/收口失败/定时器自杀三个),额度暂停
