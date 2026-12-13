@@ -3,6 +3,22 @@
 All notable changes to `hulane` (formerly `cmdb-dev`) are recorded here.
 Versions follow Semantic Versioning.
 
+## [3.18.0] - 2026-12-13
+
+### Added
+
+- 等待态统一看护 watchdog(REQ-29):流水线三类后台任务卡死(额度定时器进程死亡、CI 守望悬死、子代理派发悬死)的检测与自愈——编排者结束回合进入被动等待前经新增 MCP 工具 `hulane_watchdog`(第 17 工具)上后台看护任务,A 类探测 paused 断点定时器 PID 死亡(timer_dead)与过重置点(timer_overdue,覆盖无定时器降级路径),C 类派发超 TTL(dispatch_ttl,醒后 worktree 活动探查:新鲜则 extend 续期、同一派发最多自动续期 2 次,悬死才单写者检验后重派),B 类带单次超时的 `gh run view` 探 CI 结论(ci_concluded)与 TTL 兜底(ci_ttl),hybrid 保留裸 `gh run watch` 主通道。触发以 `HULANE_WATCHDOG` 前缀六种 reason 标记唤醒会话,醒后一律先复核事实再续走;全线 fail-open,误判最坏为一次幂等多余唤醒。核心库 `hulane/scripts/lib/watchdog.mjs`+薄 CLI,config 复用 quota-resume 六键(enabled/dispatch_ttl_minutes/ci_ttl_minutes/ci_poll_seconds/max_runtime_minutes/quota_overdue_margin_minutes,缺失回默认),hooks/守卫/状态机/令牌零改动。lifecycle 规格 +2 Requirement(9+8=17 Scenario)。
+- 报销插件交付物打包硬要求(REQ-26,invoice-expense-report 0.3.0):多发票合并 zip 打包 + Excel 明细清单,出差报销必附出差审批 PDF,禁用截图贴 Word。
+
+### Fixed
+
+- 状态机合并门后 CI 异红合法回退(BUG-28):`merging` 与 `waiting_human_merge` 各新增 `checks_failed→doing` 出边,消除「CI 异红落在合并门之后」被迫 block→resume(to=pr_open) 三步绕行(实发例:hulane-opencode BUG-46/REQ-51);复用既有副作用与 REWORK 预算(每次恰扣一),落 doing 而非 pr_checking 避免双扣;假红抖动仍走 BUG-18 verify 自环;高风险单回退返工后须新的人工 approve_merge。authorization REQUIRED_STATE 与守卫零改动。
+- 报销勾稽口径写死按文件名逐行核对(BUG-27,invoice-expense-report 0.3.0):佐证材料全部入包,多发票勾稽不再受文件名顺序影响。
+
+### Changed
+
+- 遗留收口(REQ-30):`planWatchdog` ci 分支对 `readItemStatus` 包 try/catch,非 ENOENT 环境级 IO 错误降级 `none+item_status_unreadable`(与规格 SHALL NOT 抛错一致化,ENOENT 路径零变化)+EISDIR 模拟用例;`FLOWCHARTS.md` 与 `Hulane_ZCode_AI_Dev_Workflow.md` 状态图补齐 BUG-28 两条回退出边与 BUG-18 自环标注,预算句点明 checks_failed 三个合法源状态。
+
 ## [3.17.0] - 2026-12-03
 
 ### Changed
