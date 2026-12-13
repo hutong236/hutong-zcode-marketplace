@@ -299,6 +299,27 @@ test("acceptance 5 (arm side): planWatchdog ci requires pr_checking/building plu
   assert.ok(!withoutRepo.watchdog_command.includes("--ci-repo"));
 });
 
+// REQ-30:state.json 路径被目录占用(EISDIR)是环境级 IO 错误——降级 none 不抛错、
+// 不生成命令、不记 arm 审计;ENOENT 仍由 readItemStatus 内部当 null 走原路径
+test("planWatchdog ci preconditions: environment-level IO errors reading state.json degrade to none + item_status_unreadable", () => {
+  const h = harness({ status: "pr_checking" });
+  fs.rmSync(storeFileOf(h.root));
+  fs.mkdirSync(storeFileOf(h.root)); // 路径被目录占用:readFileSync 抛 EISDIR
+  let result;
+  assert.doesNotThrow(() => {
+    result = plan(h.root, { kind: "ci", ciRunId: "12345", item: "REQ-30" });
+  });
+  assert.equal(result.watchdog_action, "none");
+  assert.equal(result.reason, "item_status_unreadable");
+  assert.equal(result.degraded, null);
+  assert.equal(result.watchdog_command, null);
+  assert.equal(result.watchdog_id, null);
+  const auditEntries = fs.existsSync(path.join(h.root, ".hulane", "quota-resume", "audit.jsonl"))
+    ? auditOf(h.root).filter((entry) => entry.event === "watchdog_armed")
+    : [];
+  assert.deepEqual(auditEntries, []);
+});
+
 test("acceptance 6: a live same-kind watchdog whose deadline has not passed is reused without a new command", async () => {
   const h = harness({ checkpoint: checkpointFixture({ state: "armed", dispatch: { step: "coder#1", in_flight: true, started_at: NOW_ISO, ended_at: null } }) });
   const child = liveProcess();
