@@ -244,7 +244,14 @@ export function planWatchdog({ root, pluginRoot, item, kind, ciRunId = null, ciR
     const baseMs = extend || !Number.isFinite(startedMs) ? nowMs : startedMs;
     deadlineEpochS = Math.floor((baseMs + config.watchdog.dispatch_ttl_minutes * 60000) / 1000);
   } else {
-    const status = readItemStatus(root, item);
+    // 环境级 IO 错误(state.json 路径被目录占用等)降级 none:规格 SHALL NOT 抛错,
+    // 与运行循环侧 try/catch→null 防护同款;ENOENT 由 readItemStatus 内部当 null,零变化
+    let status = null;
+    try {
+      status = readItemStatus(root, item);
+    } catch {
+      return noneResult(kind, "item_status_unreadable");
+    }
     if (!CI_WATCHING_STATUSES.includes(status)) return noneResult(kind, "item_not_watching_ci");
     if (!SHELL_SAFE_TOKEN.test(String(ciRunId ?? ""))) return noneResult(kind, "ci_run_id_required");
     deadlineEpochS = Math.floor((nowMs + config.watchdog.ci_ttl_minutes * 60000) / 1000);

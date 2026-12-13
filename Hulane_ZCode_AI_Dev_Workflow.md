@@ -166,6 +166,9 @@ stateDiagram-v2
   pr_checking --> merging: low/medium risk
   pr_checking --> waiting_human_merge: high risk
   waiting_human_merge --> merging: approve_merge
+  waiting_human_merge --> doing: checks_failed
+  merging --> doing: checks_failed
+  merging --> merging: checks_passed（BUG-18 重钉）
   merging --> waiting_tag_confirm: pr_merged
   waiting_tag_confirm --> building: approve_tag
   waiting_tag_confirm --> waiting_close: approve_skip
@@ -177,7 +180,8 @@ stateDiagram-v2
 
 任意非终态可因证据充分的异常进入 `blocked`。`tests_failed`、
 `changes_requested`、`checks_failed` 合计自动返工最多 3 轮；下一次失败必须
-阻塞并等待人工处理。
+阻塞并等待人工处理。`checks_failed` 可发自
+`pr_checking`/`waiting_human_merge`/`merging` 三个合法源状态。
 
 `specs_synced` 是 `waiting_close` 上的自环事件：spec_sync_required 工单在
 合并后、关单前必须经 `hulane_record_specs_synced` 对 merged_sha 提交树校验

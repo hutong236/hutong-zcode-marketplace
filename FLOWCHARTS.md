@@ -113,7 +113,9 @@ flowchart TD
 - Tester 以 delta Scenario 为用例来源并回报 scenario→覆盖矩阵；
   Reviewer 做 diff 与 delta 声明行为的行为对照。
 - `tests_failed`、`changes_requested`、`checks_failed` 合计自动返工最多 3 轮，
-  第 4 次失败必须阻塞等人工。
+  第 4 次失败必须阻塞等人工。`checks_failed` 可发自
+  `pr_checking`/`waiting_human_merge`/`merging` 三个合法源状态
+  （合并门后 CI 异红同样回 Coder，见第 4 节）。
 - 推送是受守卫保护的特权操作：token 一次性、命令形状精确、禁止批量合并多条操作。
 
 ---
@@ -131,6 +133,9 @@ flowchart TD
   V2 -->|"成功"| RISK{"风险分级"}
   RISK -->|"低/中风险"| MG["一次合并：<br>gh pr merge --squash<br>--match-head-commit 已存的 PR head SHA<br>（状态核验，无需 token；<br>人工批准也不豁免 checks）"]
   RISK -->|"高风险"| GB{{"Gate B：waiting_human_merge<br>等 /hulane_merge_approve"}} --> MG
+  GB -->|"waiting_human_merge 异红<br>checks_failed → doing 回 Coder（计入 3 轮）"| CF
+  MG -->|"merging 异红<br>checks_failed → doing 回 Coder（计入 3 轮）"| CF
+  MG -->|"checks_passed 自环（BUG-18 重钉）：<br>head 前移后原地更新 pr_head_sha 等证据<br>状态保持 merging，不消耗返工预算"| MG
   MG --> MR["pr_merged，记录 merged SHA"]
 ```
 
